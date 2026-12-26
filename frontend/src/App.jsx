@@ -1,15 +1,212 @@
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
-import Home from './pages/Home';
-import PlaylistView from './pages/PlaylistView';
+import { useCallback, useEffect, useState } from 'react';
+import { ApiError, createPlaylist, getPlaylist } from './api/playlists';
+import { PlaylistForm } from './components/PlaylistForm';
+import { ProgressState } from './components/ProgressState';
+import { TrackList } from './components/TrackList';
+import { SLUG_PATTERN } from './utils/format';
+
+function getSlugFromPath(pathname) {
+  const match = pathname.match(/^\/p\/([^/]+)\/?$/);
+  return match ? match[1] : null;
+}
 
 export default function App() {
+  const [pathname, setPathname] = useState(() => window.location.pathname);
+  const [playlist, setPlaylist] = useState(null);
+  const [loadError, setLoadError] = useState(null);
+  const [pollWarning, setPollWarning] = useState('');
+  const [retryError, setRetryError] = useState('');
+  const [retrying, setRetrying] = useState(false);
+  const [pollNonce, setPollNonce] = useState(0);
+
+  const activeSlug = getSlugFromPath(pathname);
+  const currentPlaylist = playlist?.slug === activeSlug ? playlist : null;
+
+  const navigate = useCallback((nextPath) => {
+    if (window.location.pathname !== nextPath) {
+      window.history.pushState({}, '', nextPath);
+    }
+    setPathname(nextPath);
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => setPathname(window.location.pathname);
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    if (!activeSlug) {
+      setPlaylist(null);
+      setLoadError(null);
+      setPollWarning('');
+      setRetryError('');
+      return;
+    }
+
+    if (!SLUG_PATTERN.test(activeSlug)) {
+      setPlaylist(null);
+      setLoadError('That playlist link is not valid.');
+      setPollWarning('');
+      setRetryError('');
+      return;
+    }
+
+    let cancelled = false;
+    let timerId = null;
+    const controller = new AbortController();
+
+    setLoadError(null);
+    setPollWarning('');
+    setRetryError('');
+
+    async function poll() {
+      try {
+        const data = await getPlaylist(activeSlug, { signal: controller.signal });
+        if (cancelled) return;
+
+        setPlaylist(data);
+        setPollWarning('');
+
+        if (data.status === 'queued' || data.status === 'processing') {
+          timerId = window.setTimeout(poll, 2500);
+        }
+      } catch (err) {
+        if (cancelled || err.name === 'AbortError') return;
+
+        if (err instanceof ApiError && err.status === 404) {
+          setPlaylist(null);
+          setLoadError('Playlist not found.');
+          return;
+        }
+
+        setPollWarning('Connection hiccup while checking status—retrying…');
+        timerId = window.setTimeout(poll, 4000);
+      }
+    }
+
+    poll();
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+      controller.abort();
+    };
+  }, [activeSlug, pollNonce]);
+
+  function handleCreated(data) {
+    setPlaylist(data);
+    setLoadError(null);
+    setPollWarning('');
+    setRetryError('');
+    navigate(`/p/${data.slug}`);
+  }
+
+  function handleBackHome() {
+    setPlaylist(null);
+    setLoadError(null);
+    setPollWarning('');
+    setRetryError('');
+    navigate('/');
+  }
+
+  async function handleRetry() {
+    if (!currentPlaylist?.source_url || retrying) return;
+    setRetrying(true);
+    setRetryError('');
+
+    try {
+      const updated = await createPlaylist(currentPlaylist.source_url);
+      setPlaylist((prev) => ({
+        ...(prev?.slug === activeSlug ? prev : {}),
+        ...updated,
+        error_message: null,
+        tracks: [],
+      }));
+      setPollNonce((n) => n + 1);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 429 && err.retryAfter) {
+        setRetryError(`Too many requests. Please wait ${err.retryAfter}s before retrying.`);
+      } else {
+        setRetryError(err.message || 'Could not restart processing right now.');
+      }
+    } finally {
+      setRetrying(false);
+    }
+  }
+
   return (
-    <BrowserRouter>
-      <Routes>
-        <Route path="/" element={<Home />} />
-        <Route path="/p/:slug" element={<PlaylistView />} />
-        <Route path="*" element={<Navigate to="/" replace />} />
-      </Routes>
-    </BrowserRouter>
+    <div className="app-shell">
+      <nav className="topbar">
+        <button type="button" className="brand" onClick={handleBackHome}>
+          <span className="brand-dot" aria-hidden="true" />
+          Orpheus
+        </button>
+      </nav>
+
+      <main className="main-content">
+        {!activeSlug && <PlaylistForm onCreated={handleCreated} />}
+
+        {activeSlug && loadError && (
+          <section className="status-card">
+            <span className="eyebrow error-text">Error</span>
+            <h2>{loadError}</h2>
+            <button type="button" className="primary-btn" onClick={handleBackHome}>
+              Back to home
+            </button>
+          </section>
+        )}
+
+        {activeSlug &&
+          !loadError &&
+          (!currentPlaylist ||
+            currentPlaylist.status === 'queued' ||
+            currentPlaylist.status === 'processing') && (
+            <>
+              <ProgressState
+                playlist={currentPlaylist}
+                slug={activeSlug}
+                onBack={handleBackHome}
+              />
+              {pollWarning && <p className="poll-warning">{pollWarning}</p>}
+            </>
+          )}
+
+        {activeSlug && !loadError && currentPlaylist?.status === 'failed' && (
+          <section className="status-card">
+            <span className="eyebrow error-text">Processing Failed</span>
+            <h2>Could not convert this playlist</h2>
+            <p className="muted-copy">
+              {currentPlaylist.error_message ||
+                'The playlist may be private, empty, or temporarily unreachable.'}
+            </p>
+            {retryError && (
+              <p className="inline-error" role="alert">
+                {retryError}
+              </p>
+            )}
+            <div className="header-actions centered">
+              {currentPlaylist.source_url && (
+                <button
+                  type="button"
+                  className="primary-btn"
+                  onClick={handleRetry}
+                  disabled={retrying}
+                >
+                  {retrying ? 'Retrying…' : 'Retry playlist'}
+                </button>
+              )}
+              <button type="button" className="ghost-btn" onClick={handleBackHome}>
+                Try another link
+              </button>
+            </div>
+          </section>
+        )}
+
+        {activeSlug && !loadError && currentPlaylist?.status === 'completed' && (
+          <TrackList playlist={currentPlaylist} onBack={handleBackHome} />
+        )}
+      </main>
+    </div>
   );
 }
