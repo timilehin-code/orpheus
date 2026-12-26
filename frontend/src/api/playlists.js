@@ -62,3 +62,21 @@ export async function getPlaylist(slug, { signal } = {}) {
 
   return response.json();
 }
+
+export async function startSpotifyImport({ slug, title, isPublic }) {
+  const response = await fetch(`${API_BASE}/imports/spotify/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      slug,
+      title: title.trim(),
+      is_public: Boolean(isPublic),
+    }),
+  });
+
+  if (!response.ok) {
+    throw await parseError(response, 'Could not start the Spotify import.');
+  }
+
+  return response.json();
+}

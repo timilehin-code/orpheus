@@ -6,6 +6,9 @@ import {
 } from '../utils/export';
 import { formatDuration, getPlatformMeta, safeHttpUrl } from '../utils/format';
 import { AppleMusicIcon, SpotifyIcon, YouTubeMusicIcon } from './PlatformIcons';
+import { SpotifyImportModal } from './SpotifyImportModal';
+
+const SPOTIFY_ID_PATTERN = /^[a-zA-Z0-9]+$/;
 
 const PLATFORM_BUTTONS = [
   { key: 'spotify', label: 'Spotify', Icon: SpotifyIcon },
@@ -41,12 +44,18 @@ function Artwork({ src, alt, className }) {
 export function TrackList({ playlist, onBack }) {
   const [copied, setCopied] = useState(false);
   const [spotifyCopied, setSpotifyCopied] = useState(false);
+  const [showSpotifyModal, setShowSpotifyModal] = useState(false);
 
   const sourceMeta = getPlatformMeta(playlist.source_platform);
   const originalUrl = safeHttpUrl(playlist.source_url);
   const tracks = Array.isArray(playlist.tracks) ? playlist.tracks : [];
   const youtubeBatches = buildYouTubeQueueBatches(tracks);
   const spotifyUrlList = buildSpotifyTrackUrlList(tracks);
+
+  const matchedSpotifyCount = tracks.filter(
+    (track) => typeof track?.spotify_id === 'string' && SPOTIFY_ID_PATTERN.test(track.spotify_id)
+  ).length;
+  const skippedSpotifyCount = Math.max(0, tracks.length - matchedSpotifyCount);
 
   async function handleCopyLink() {
     const shareUrl = `${window.location.origin}/p/${playlist.slug}`;
@@ -110,8 +119,27 @@ export function TrackList({ playlist, onBack }) {
         </div>
       </header>
 
-      {(youtubeBatches.length > 0 || spotifyUrlList || tracks.length > 0) && (
+      {tracks.length > 0 && (
         <div className="bulk-actions">
+          <button
+            type="button"
+            className="spotify-import-btn"
+            onClick={() => setShowSpotifyModal(true)}
+            disabled={matchedSpotifyCount === 0}
+            title={
+              matchedSpotifyCount === 0
+                ? 'No tracks in this playlist have a Spotify match'
+                : 'Create this playlist in your Spotify account'
+            }
+          >
+            <SpotifyIcon size={15} />
+            <span>
+              {matchedSpotifyCount > 0
+                ? `Import to Spotify (${matchedSpotifyCount})`
+                : 'No Spotify matches'}
+            </span>
+          </button>
+
           {youtubeBatches.map((batch) => (
             <a
               key={batch.start}
@@ -136,11 +164,9 @@ export function TrackList({ playlist, onBack }) {
             </button>
           )}
 
-          {tracks.length > 0 && (
-            <button type="button" className="ghost-btn" onClick={() => downloadPlaylistCsv(playlist)}>
-              Export CSV
-            </button>
-          )}
+          <button type="button" className="ghost-btn" onClick={() => downloadPlaylistCsv(playlist)}>
+            Export CSV
+          </button>
         </div>
       )}
 
@@ -203,6 +229,15 @@ export function TrackList({ playlist, onBack }) {
             </article>
           ))}
         </div>
+      )}
+
+      {showSpotifyModal && (
+        <SpotifyImportModal
+          playlist={playlist}
+          matchedCount={matchedSpotifyCount}
+          skippedCount={skippedSpotifyCount}
+          onClose={() => setShowSpotifyModal(false)}
+        />
       )}
     </section>
   );
