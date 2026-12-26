@@ -5,14 +5,36 @@ declare(strict_types=1);
 namespace App\Controllers;
 
 use App\Repositories\PlaylistRepository;
+use App\Repositories\RateLimitRepository;
+use App\Services\WorkerDispatcher;
+use PDOException;
 
 class PlaylistController
 {
-    public function __construct(private PlaylistRepository $playlists) {}
+    private const STALE_AFTER_SECONDS = 240;
+
+    public function __construct(
+        private PlaylistRepository $playlists,
+        private RateLimitRepository $rateLimits,
+        private WorkerDispatcher $dispatcher
+    ) {}
 
     public function store(): void
     {
-        $input = json_decode(file_get_contents('php://input'), true) ?? [];
+        $maxRequests = (int) ($_ENV['RATE_LIMIT_MAX'] ?? 10);
+        $windowSeconds = (int) ($_ENV['RATE_LIMIT_WINDOW'] ?? 600);
+        $limit = $this->rateLimits->consume($this->resolveClientIp(), 'create_playlist', $maxRequests, $windowSeconds);
+
+        if (!$limit['allowed']) {
+            header('Retry-After: ' . $limit['retry_after']);
+            $this->json([
+                'error'       => 'Too many requests. Please wait before submitting another playlist.',
+                'retry_after' => $limit['retry_after'],
+            ], 429);
+            return;
+        }
+
+        $input = json_decode((string) file_get_contents('php://input'), true) ?? [];
         $rawUrl = trim((string) ($input['url'] ?? ''));
 
         $parsed = $this->parsePlaylistUrl($rawUrl);
@@ -28,62 +50,162 @@ class PlaylistController
 
         $existing = $this->playlists->findByUrlHash($hash);
         if ($existing !== null) {
-            $isStale = $existing['status'] === 'processing'
-                && !empty($existing['updated_at'])
-                && (time() - strtotime((string) $existing['updated_at'])) > 240;
+            $playlistId = (int) $existing['id'];
 
-            if ($existing['status'] === 'failed' || $isStale) {
-                $playlistId = (int) $existing['id'];
-                $this->playlists->resetForRetry($playlistId);
-                $this->dispatchBackgroundWorker($playlistId);
-                $this->json(['slug' => $existing['slug'], 'status' => 'processing']);
-                return;
+            if ($existing['status'] === 'failed' || $existing['status'] === 'processing') {
+                if ($this->playlists->resetForRetry($playlistId, self::STALE_AFTER_SECONDS)) {
+                    $this->attemptDispatch($playlistId);
+                }
+            } elseif ($existing['status'] === 'queued') {
+                $this->attemptDispatch($playlistId);
             }
 
-            $this->json(['slug' => $existing['slug'], 'status' => $existing['status']]);
+            $fresh = $this->playlists->findById($playlistId) ?? $existing;
+            $this->json($this->formatJobResponse($fresh), 200);
             return;
         }
 
         $slug = bin2hex(random_bytes(4));
-        $playlistId = $this->playlists->create($slug, $platform, $cleanUrl, $hash);
 
-        $this->dispatchBackgroundWorker($playlistId);
+        try {
+            $playlistId = $this->playlists->create($slug, $platform, $cleanUrl, $hash);
+        } catch (PDOException $e) {
+            // Two concurrent requests pasted the exact same URL at the same instant
+            if ((string) $e->getCode() === '23000') {
+                $winner = $this->playlists->findByUrlHash($hash);
+                if ($winner !== null) {
+                    $this->json($this->formatJobResponse($winner), 200);
+                    return;
+                }
+            }
+            throw $e;
+        }
 
-        $this->json(['slug' => $slug, 'status' => 'processing'], 201);
+        $this->attemptDispatch($playlistId);
+        $fresh = $this->playlists->findById($playlistId);
+
+        $this->json(
+            $fresh !== null
+                ? $this->formatJobResponse($fresh)
+                : [
+                    'slug'            => $slug,
+                    'status'          => 'queued',
+                    'track_count'     => 0,
+                    'processed_count' => 0,
+                    'is_truncated'    => false,
+                ],
+            201
+        );
     }
 
     public function show(string $slug): void
     {
+        if (!preg_match('/^[a-f0-9]{8}$/', $slug)) {
+            $this->json(['error' => 'Playlist not found.'], 404);
+            return;
+        }
+
         $playlist = $this->playlists->findBySlug($slug);
         if ($playlist === null) {
             $this->json(['error' => 'Playlist not found.'], 404);
             return;
         }
 
-        $tracks = $playlist['status'] === 'completed'
-            ? $this->playlists->getTracksForPlaylist((int) $playlist['id'])
-            : [];
+        $storefront = $this->extractAppleStorefront(
+            (string) $playlist['source_platform'],
+            (string) $playlist['source_url']
+        );
+
+        $tracks = [];
+        if ($playlist['status'] === 'completed') {
+            foreach ($this->playlists->getTracksForPlaylist((int) $playlist['id']) as $track) {
+                $track['id'] = (int) $track['id'];
+                $track['duration_ms'] = $track['duration_ms'] !== null ? (int) $track['duration_ms'] : null;
+                $track['links'] = $this->buildTrackLinks($track, $storefront);
+                $tracks[] = $track;
+            }
+        }
 
         unset($playlist['id']);
+        $playlist['track_count'] = (int) $playlist['track_count'];
+        $playlist['processed_count'] = (int) $playlist['processed_count'];
+        $playlist['is_truncated'] = (bool) $playlist['is_truncated'];
         $playlist['tracks'] = $tracks;
 
         $this->json($playlist);
     }
 
+    private function attemptDispatch(int $playlistId): void
+    {
+        if (!$this->dispatcher->canDispatch()) {
+            return;
+        }
+
+        $maxWorkers = max(1, (int) ($_ENV['MAX_CONCURRENT_WORKERS'] ?? 3));
+        $claimedId = $this->playlists->claimQueuedForDispatch($maxWorkers, self::STALE_AFTER_SECONDS, $playlistId);
+
+        if ($claimedId !== null && !$this->dispatcher->dispatch($claimedId)) {
+            $this->playlists->requeue($claimedId);
+        }
+    }
+
+    private function buildTrackLinks(array $track, string $appleStorefront): array
+    {
+        $query = rawurlencode(trim("{$track['artist']} {$track['title']}"));
+
+        $spotifyId = $track['spotify_id'] ?? null;
+        $appleId = $track['apple_music_id'] ?? null;
+        $youtubeId = $track['youtube_music_id'] ?? null;
+
+        return [
+            'spotify' => [
+                'url'     => !empty($spotifyId)
+                    ? "https://open.spotify.com/track/{$spotifyId}"
+                    : "https://open.spotify.com/search/{$query}",
+                'matched' => !empty($spotifyId),
+            ],
+            'apple_music' => [
+                'url'     => !empty($appleId)
+                    ? "https://music.apple.com/{$appleStorefront}/song/{$appleId}"
+                    : "https://music.apple.com/{$appleStorefront}/search?term={$query}",
+                'matched' => !empty($appleId),
+            ],
+            'youtube_music' => [
+                'url'     => !empty($youtubeId)
+                    ? "https://music.youtube.com/watch?v={$youtubeId}"
+                    : "https://music.youtube.com/search?q={$query}",
+                'matched' => !empty($youtubeId),
+            ],
+        ];
+    }
+
+    private function extractAppleStorefront(string $sourcePlatform, string $sourceUrl): string
+    {
+        if (
+            $sourcePlatform === 'apple_music'
+            && preg_match('#music\.apple\.com/([a-z]{2})/playlist/#i', $sourceUrl, $m)
+        ) {
+            return strtolower($m[1]);
+        }
+
+        $configured = strtolower(trim((string) ($_ENV['APPLE_MUSIC_STOREFRONT'] ?? 'us')));
+        return preg_match('/^[a-z]{2}$/', $configured) ? $configured : 'us';
+    }
+
     private function parsePlaylistUrl(string $url): ?array
     {
-        // Supports regional prefixes like open.spotify.com/intl-en/playlist/...
+        // Regional prefixes supported: open.spotify.com/intl-en/playlist/...
         if (preg_match('#open\.spotify\.com/(?:intl-[a-z-]+/)?playlist/([a-zA-Z0-9]+)#i', $url, $m)) {
             return ['spotify', "https://open.spotify.com/playlist/{$m[1]}"];
         }
 
         // Supports both /playlist/name/pl.xxx and /playlist/pl.xxx
-        if (preg_match('#music\.apple\.com/([a-z]{2})/playlist/(?:[^/]+/)?(pl\.[a-zA-Z0-9-]+)#i', $url, $m)) {
-            return ['apple_music', "https://music.apple.com/" . strtolower($m[1]) . "/playlist/{$m[2]}"];
+        if (preg_match('~music\.apple\.com/([a-z]{2})/playlist/(?:[^/?#]+/)?(pl\.[a-zA-Z0-9-]+)~i', $url, $m)) {
+            return ['apple_music', 'https://music.apple.com/' . strtolower($m[1]) . "/playlist/{$m[2]}"];
         }
 
-        // Supports /playlist?list=... and /watch?v=...&list=... (rejects personal RD auto-mixes)
-        if (preg_match('#(?:music\.)?youtube\.com/(?:playlist|watch)\?.*list=([a-zA-Z0-9_-]+)#i', $url, $m)) {
+        // Supports /playlist?list=..., /watch?v=...&list=..., and m.youtube.com (blocks personal RD auto-mixes)
+        if (preg_match('#(?:music\.|m\.)?youtube\.com/(?:playlist|watch)\?.*list=([a-zA-Z0-9_-]+)#i', $url, $m)) {
             $listId = $m[1];
             if (str_starts_with($listId, 'RD')) {
                 return null;
@@ -94,36 +216,29 @@ class PlaylistController
         return null;
     }
 
-    private function dispatchBackgroundWorker(int $playlistId): void
+    private function resolveClientIp(): string
     {
-        $worker = realpath(__DIR__ . '/../../workers/process_playlist.php');
-        if ($worker === false) {
-            return;
+        $trustProxy = strtolower(trim((string) ($_ENV['TRUST_PROXY'] ?? 'false'))) === 'true';
+        if ($trustProxy && !empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+            $firstIp = trim(explode(',', (string) $_SERVER['HTTP_X_FORWARDED_FOR'])[0]);
+            if (filter_var($firstIp, FILTER_VALIDATE_IP) !== false) {
+                return $firstIp;
+            }
         }
 
-        $phpBin = $this->resolvePhpCli();
-        $logFile = dirname($worker) . DIRECTORY_SEPARATOR . 'worker.log';
-        $cmd = escapeshellarg($phpBin) . ' ' . escapeshellarg($worker) . ' ' . $playlistId;
-
-        if (PHP_OS_FAMILY === 'Windows') {
-            pclose(popen('start /B "" ' . $cmd . ' >> ' . escapeshellarg($logFile) . ' 2>&1', 'r'));
-        } else {
-            exec($cmd . ' >> ' . escapeshellarg($logFile) . ' 2>&1 &');
-        }
+        $remote = (string) ($_SERVER['REMOTE_ADDR'] ?? '');
+        return filter_var($remote, FILTER_VALIDATE_IP) !== false ? $remote : '0.0.0.0';
     }
 
-    private function resolvePhpCli(): string
+    private function formatJobResponse(array $row): array
     {
-        if (!empty($_ENV['PHP_CLI_PATH'])) {
-            return (string) $_ENV['PHP_CLI_PATH'];
-        }
-
-        if (PHP_OS_FAMILY === 'Windows') {
-            $candidate = PHP_BINDIR . DIRECTORY_SEPARATOR . 'php.exe';
-            return file_exists($candidate) ? $candidate : 'php';
-        }
-
-        return PHP_BINARY ?: 'php';
+        return [
+            'slug'            => $row['slug'],
+            'status'          => $row['status'],
+            'track_count'     => (int) ($row['track_count'] ?? 0),
+            'processed_count' => (int) ($row['processed_count'] ?? 0),
+            'is_truncated'    => (bool) ($row['is_truncated'] ?? false),
+        ];
     }
 
     private function json(array $data, int $status = 200): void
