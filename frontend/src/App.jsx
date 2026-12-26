@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ApiError, createPlaylist, getPlaylist } from './api/playlists';
+import { ImportResultBanner } from './components/ImportResultBanner';
 import { PlaylistForm } from './components/PlaylistForm';
 import { ProgressState } from './components/ProgressState';
 import { TrackList } from './components/TrackList';
@@ -10,6 +11,45 @@ function getSlugFromPath(pathname) {
   return match ? match[1] : null;
 }
 
+function readImportResultFromSearch(search) {
+  const params = new URLSearchParams(search);
+  const status = params.get('import_status');
+  if (!['success', 'partial', 'cancelled', 'error'].includes(status)) {
+    return null;
+  }
+
+  const parseCount = (key) => {
+    const value = Number.parseInt(params.get(key) || '0', 10);
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  };
+
+  return {
+    status,
+    platform: params.get('import_platform') || 'spotify',
+    added: parseCount('import_added'),
+    skipped: parseCount('import_skipped'),
+    failed: parseCount('import_failed'),
+    url: params.get('import_url') || '',
+    message: params.get('import_message') || '',
+  };
+}
+
+function stripImportParamsFromUrl() {
+  const url = new URL(window.location.href);
+  let changed = false;
+
+  for (const key of [...url.searchParams.keys()]) {
+    if (key.startsWith('import_')) {
+      url.searchParams.delete(key);
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+  }
+}
+
 export default function App() {
   const [pathname, setPathname] = useState(() => window.location.pathname);
   const [playlist, setPlaylist] = useState(null);
@@ -18,9 +58,18 @@ export default function App() {
   const [retryError, setRetryError] = useState('');
   const [retrying, setRetrying] = useState(false);
   const [pollNonce, setPollNonce] = useState(0);
+  const [importResult, setImportResult] = useState(() =>
+    readImportResultFromSearch(window.location.search)
+  );
 
   const activeSlug = getSlugFromPath(pathname);
   const currentPlaylist = playlist?.slug === activeSlug ? playlist : null;
+
+  useEffect(() => {
+    if (importResult) {
+      stripImportParamsFromUrl();
+    }
+  }, [importResult]);
 
   const navigate = useCallback((nextPath) => {
     if (window.location.pathname !== nextPath) {
@@ -99,6 +148,7 @@ export default function App() {
     setLoadError(null);
     setPollWarning('');
     setRetryError('');
+    setImportResult(null);
     navigate(`/p/${data.slug}`);
   }
 
@@ -107,6 +157,7 @@ export default function App() {
     setLoadError(null);
     setPollWarning('');
     setRetryError('');
+    setImportResult(null);
     navigate('/');
   }
 
@@ -145,6 +196,14 @@ export default function App() {
       </nav>
 
       <main className="main-content">
+        {importResult && (
+          <ImportResultBanner
+            result={importResult}
+            tracks={currentPlaylist?.status === 'completed' ? currentPlaylist.tracks : []}
+            onDismiss={() => setImportResult(null)}
+          />
+        )}
+
         {!activeSlug && <PlaylistForm onCreated={handleCreated} />}
 
         {activeSlug && loadError && (
