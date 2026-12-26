@@ -6,14 +6,16 @@ namespace App\Services;
 
 use DateInterval;
 use RuntimeException;
+use Throwable;
 
 class YouTubeExtractor implements PlaylistExtractorInterface
 {
     private const MAX_TRACKS = 100;
+    private const MAX_API_PAGES = 4;
 
     public function extract(string $playlistUrl): array
     {
-        if (!preg_match('#(?:music\.)?youtube\.com/(?:playlist|watch)\?.*list=([a-zA-Z0-9_-]+)#i', $playlistUrl, $matches)) {
+        if (!preg_match('#(?:music\.|m\.)?youtube\.com/(?:playlist|watch)\?.*list=([a-zA-Z0-9_-]+)#i', $playlistUrl, $matches)) {
             throw new RuntimeException('Invalid YouTube or YouTube Music playlist URL.');
         }
 
@@ -27,8 +29,11 @@ class YouTubeExtractor implements PlaylistExtractorInterface
 
     private function extractViaApi(string $listId, string $apiKey): array
     {
+        $encodedListId = urlencode($listId);
+        $encodedKey = urlencode($apiKey);
+
         $meta = $this->httpGetJson(
-            "https://www.googleapis.com/youtube/v3/playlists?part=snippet&id={$listId}&key={$apiKey}"
+            "https://www.googleapis.com/youtube/v3/playlists?part=snippet&id={$encodedListId}&key={$encodedKey}"
         );
         $snippet = $meta['items'][0]['snippet'] ?? null;
         if (!$snippet) {
@@ -37,43 +42,60 @@ class YouTubeExtractor implements PlaylistExtractorInterface
 
         $rawItems = [];
         $pageToken = '';
+        $pagesFetched = 0;
+        $isTruncated = false;
 
-        while (count($rawItems) < self::MAX_TRACKS) {
+        while ($pagesFetched < self::MAX_API_PAGES) {
             $pageParam = $pageToken !== '' ? '&pageToken=' . urlencode($pageToken) : '';
             $itemsRes = $this->httpGetJson(
-                "https://www.googleapis.com/youtube/v3/playlistItems?part=snippet,contentDetails&maxResults=50&playlistId={$listId}{$pageParam}&key={$apiKey}"
+                "https://www.googleapis.com/youtube/v3/playlistItems?part=snippet,contentDetails&maxResults=50&playlistId={$encodedListId}{$pageParam}&key={$encodedKey}"
             );
+            $pagesFetched++;
 
-            foreach ($itemsRes['items'] ?? [] as $item) {
-                $rawItems[] = $item;
-                if (count($rawItems) >= self::MAX_TRACKS) {
-                    break;
+            $pageItems = $itemsRes['items'] ?? [];
+            $nextPageToken = (string) ($itemsRes['nextPageToken'] ?? '');
+
+            foreach ($pageItems as $item) {
+                $videoId = trim((string) ($item['contentDetails']['videoId'] ?? ''));
+                $itemSnippet = $item['snippet'] ?? [];
+                $rawTitle = trim((string) ($itemSnippet['title'] ?? ''));
+
+                if ($videoId === '' || $rawTitle === '' || $rawTitle === 'Private video' || $rawTitle === 'Deleted video') {
+                    continue;
                 }
+
+                if (count($rawItems) >= self::MAX_TRACKS) {
+                    $isTruncated = true;
+                    break 2;
+                }
+
+                $rawItems[] = $item;
             }
 
-            $pageToken = (string) ($itemsRes['nextPageToken'] ?? '');
-            if ($pageToken === '') {
+            if (empty($pageItems) || $nextPageToken === '') {
                 break;
             }
+
+            if (count($rawItems) >= self::MAX_TRACKS || $pagesFetched >= self::MAX_API_PAGES) {
+                $isTruncated = true;
+                break;
+            }
+
+            $pageToken = $nextPageToken;
         }
 
-        $videoIds = array_values(array_filter(array_map(
-            fn($item) => $item['contentDetails']['videoId'] ?? null,
+        $videoIds = array_values(array_map(
+            static fn(array $item): string => (string) $item['contentDetails']['videoId'],
             $rawItems
-        )));
+        ));
 
-        $durations = $this->fetchVideoDurations($videoIds, $apiKey);
+        $durations = $this->fetchVideoDurations($videoIds, $encodedKey);
         $tracks = [];
 
         foreach ($rawItems as $item) {
-            $videoId = $item['contentDetails']['videoId'] ?? '';
+            $videoId = (string) $item['contentDetails']['videoId'];
             $itemSnippet = $item['snippet'] ?? [];
             $rawTitle = trim((string) ($itemSnippet['title'] ?? ''));
-
-            if ($videoId === '' || $rawTitle === '' || $rawTitle === 'Private video' || $rawTitle === 'Deleted video') {
-                continue;
-            }
-
             $channel = (string) ($itemSnippet['videoOwnerChannelTitle'] ?? 'Unknown Artist');
             [$artist, $title] = $this->parseArtistAndTitle($rawTitle, $channel);
 
@@ -83,6 +105,7 @@ class YouTubeExtractor implements PlaylistExtractorInterface
                 'duration_ms' => $durations[$videoId] ?? null,
                 'platform_id' => $videoId,
                 'cover_url'   => $itemSnippet['thumbnails']['high']['url']
+                    ?? $itemSnippet['thumbnails']['medium']['url']
                     ?? $itemSnippet['thumbnails']['default']['url']
                     ?? "https://i.ytimg.com/vi/{$videoId}/hqdefault.jpg",
             ];
@@ -93,15 +116,17 @@ class YouTubeExtractor implements PlaylistExtractorInterface
         }
 
         return [
-            'title'     => trim((string) ($snippet['title'] ?? 'YouTube Playlist')),
-            'cover_url' => $snippet['thumbnails']['high']['url']
+            'title'        => trim((string) ($snippet['title'] ?? 'YouTube Playlist')),
+            'cover_url'    => $snippet['thumbnails']['high']['url']
+                ?? $snippet['thumbnails']['medium']['url']
                 ?? $snippet['thumbnails']['default']['url']
                 ?? ($tracks[0]['cover_url'] ?? null),
-            'tracks'    => $tracks,
+            'tracks'       => $tracks,
+            'is_truncated' => $isTruncated,
         ];
     }
 
-    private function fetchVideoDurations(array $videoIds, string $apiKey): array
+    private function fetchVideoDurations(array $videoIds, string $encodedKey): array
     {
         if (empty($videoIds)) {
             return [];
@@ -109,17 +134,25 @@ class YouTubeExtractor implements PlaylistExtractorInterface
 
         $map = [];
         foreach (array_chunk($videoIds, 50) as $chunk) {
-            $ids = implode(',', $chunk);
+            $ids = implode(',', array_map('urlencode', $chunk));
             $res = $this->httpGetJson(
-                "https://www.googleapis.com/youtube/v3/videos?part=contentDetails&id={$ids}&key={$apiKey}"
+                "https://www.googleapis.com/youtube/v3/videos?part=contentDetails&id={$ids}&key={$encodedKey}"
             );
 
             foreach ($res['items'] ?? [] as $video) {
-                $iso = $video['contentDetails']['duration'] ?? '';
-                if ($iso !== '') {
+                $iso = (string) ($video['contentDetails']['duration'] ?? '');
+                if ($iso === '') {
+                    continue;
+                }
+
+                try {
                     $interval = new DateInterval($iso);
-                    $seconds = ($interval->h * 3600) + ($interval->i * 60) + $interval->s;
-                    $map[$video['id']] = $seconds * 1000;
+                    $seconds = ($interval->d * 86400) + ($interval->h * 3600) + ($interval->i * 60) + $interval->s;
+                    if ($seconds > 0) {
+                        $map[$video['id']] = $seconds * 1000;
+                    }
+                } catch (Throwable) {
+                    continue;
                 }
             }
         }
@@ -129,7 +162,7 @@ class YouTubeExtractor implements PlaylistExtractorInterface
 
     private function extractViaPage(string $listId): array
     {
-        $html = $this->httpGet("https://www.youtube.com/playlist?list={$listId}");
+        $html = $this->httpGet('https://www.youtube.com/playlist?list=' . urlencode($listId));
 
         if (!preg_match('/var ytInitialData = (\{.*?\});<\/script>/s', $html, $match)) {
             throw new RuntimeException('Could not parse YouTube playlist page.');
@@ -146,18 +179,39 @@ class YouTubeExtractor implements PlaylistExtractorInterface
             throw new RuntimeException('YouTube playlist is empty or private.');
         }
 
-        $tracks = [];
-        foreach (array_slice($contents, 0, self::MAX_TRACKS) as $entry) {
+        $validVideos = [];
+        $hasContinuation = false;
+
+        foreach ($contents as $entry) {
+            if (isset($entry['continuationItemRenderer'])) {
+                $hasContinuation = true;
+                continue;
+            }
+
             $video = $entry['playlistVideoRenderer'] ?? null;
             if (!$video || empty($video['videoId'])) {
                 continue;
             }
 
-            $videoId = $video['videoId'];
+            $rawTitle = trim((string) ($video['title']['runs'][0]['text'] ?? ''));
+            if ($rawTitle === '' || $rawTitle === 'Private video' || $rawTitle === 'Deleted video') {
+                continue;
+            }
+
+            $validVideos[] = $video;
+        }
+
+        $isTruncated = count($validVideos) > self::MAX_TRACKS || $hasContinuation;
+        $tracks = [];
+
+        foreach (array_slice($validVideos, 0, self::MAX_TRACKS) as $video) {
+            $videoId = (string) $video['videoId'];
             $rawTitle = trim((string) ($video['title']['runs'][0]['text'] ?? 'Unknown Title'));
             $channel = (string) ($video['shortBylineText']['runs'][0]['text'] ?? 'Unknown Artist');
             [$artist, $title] = $this->parseArtistAndTitle($rawTitle, $channel);
-            $seconds = isset($video['lengthSeconds']) ? (int) $video['lengthSeconds'] : 0;
+            $seconds = isset($video['lengthSeconds']) && is_numeric($video['lengthSeconds'])
+                ? (int) $video['lengthSeconds']
+                : 0;
 
             $tracks[] = [
                 'title'       => $title,
@@ -168,10 +222,15 @@ class YouTubeExtractor implements PlaylistExtractorInterface
             ];
         }
 
+        if (empty($tracks)) {
+            throw new RuntimeException('YouTube playlist is empty or private.');
+        }
+
         return [
-            'title'     => trim((string) $playlistTitle),
-            'cover_url' => $tracks[0]['cover_url'] ?? null,
-            'tracks'    => $tracks,
+            'title'        => trim((string) $playlistTitle),
+            'cover_url'    => $tracks[0]['cover_url'] ?? null,
+            'tracks'       => $tracks,
+            'is_truncated' => $isTruncated,
         ];
     }
 
