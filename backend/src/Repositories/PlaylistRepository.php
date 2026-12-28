@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Repositories;
 
 use PDO;
+use Throwable;
 
 class PlaylistRepository
 {
@@ -45,8 +46,8 @@ class PlaylistRepository
     public function create(string $slug, string $platform, string $cleanUrl, string $hash): int
     {
         $stmt = $this->db->prepare(
-            'INSERT INTO playlists (slug, source_platform, source_url, source_url_hash, status)
-             VALUES (:slug, :platform, :url, :hash, "queued")'
+            "INSERT INTO playlists (slug, source_platform, source_url, source_url_hash, status)
+             VALUES (:slug, :platform, :url, :hash, 'queued')"
         );
         $stmt->execute([
             'slug'     => $slug,
@@ -56,6 +57,44 @@ class PlaylistRepository
         ]);
 
         return (int) $this->db->lastInsertId();
+    }
+
+    public function createWithGenres(
+        string $slug,
+        string $platform,
+        string $cleanUrl,
+        string $hash,
+        array $genreIds
+    ): int {
+        $startedTx = !$this->db->inTransaction();
+        if ($startedTx) {
+            $this->db->beginTransaction();
+        }
+
+        try {
+            $playlistId = $this->create($slug, $platform, $cleanUrl, $hash);
+
+            $insertGenre = $this->db->prepare(
+                'INSERT INTO playlist_genres (playlist_id, genre_id) VALUES (:playlist_id, :genre_id)'
+            );
+            foreach ($genreIds as $genreId) {
+                $insertGenre->execute([
+                    'playlist_id' => $playlistId,
+                    'genre_id'    => (int) $genreId,
+                ]);
+            }
+
+            if ($startedTx) {
+                $this->db->commit();
+            }
+
+            return $playlistId;
+        } catch (Throwable $e) {
+            if ($startedTx && $this->db->inTransaction()) {
+                $this->db->rollBack();
+            }
+            throw $e;
+        }
     }
 
     public function resetForRetry(int $id, int $staleAfterSeconds = 240): bool
@@ -281,12 +320,94 @@ class PlaylistRepository
         $stmt->execute(['playlist_id' => $playlistId]);
         return $stmt->fetchAll();
     }
-    public function listCompleted(int $limit = 24): array
-    {
+
+    private function buildCompletedFilterSql(
+        ?string $search,
+        ?string $genreSlug,
+        ?string $sourcePlatform
+    ): array {
+        $where = ["p.status = 'completed'"];
+        $params = [];
+
+        $trimmedSearch = $search !== null ? trim($search) : '';
+        if ($trimmedSearch !== '') {
+            $escaped = str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $trimmedSearch);
+            $like = "%{$escaped}%";
+            $where[] = "(
+                p.title LIKE :q_title ESCAPE '!'
+                OR EXISTS (
+                    SELECT 1
+                    FROM playlist_tracks pt_search
+                    INNER JOIN tracks t_search ON t_search.id = pt_search.track_id
+                    WHERE pt_search.playlist_id = p.id
+                      AND (
+                          t_search.title LIKE :q_track ESCAPE '!'
+                          OR t_search.artist LIKE :q_artist ESCAPE '!'
+                      )
+                )
+            )";
+            $params[':q_title'] = $like;
+            $params[':q_track'] = $like;
+            $params[':q_artist'] = $like;
+        }
+
+        if ($genreSlug !== null && $genreSlug !== '') {
+            $where[] = "EXISTS (
+                SELECT 1
+                FROM playlist_genres pg_filter
+                INNER JOIN genres g_filter ON g_filter.id = pg_filter.genre_id
+                WHERE pg_filter.playlist_id = p.id
+                  AND g_filter.slug = :genre_slug
+            )";
+            $params[':genre_slug'] = $genreSlug;
+        }
+
+        if ($sourcePlatform !== null && $sourcePlatform !== '') {
+            $where[] = 'p.source_platform = :source_platform';
+            $params[':source_platform'] = $sourcePlatform;
+        }
+
+        return [implode(' AND ', $where), $params];
+    }
+
+    public function countCompleted(
+        ?string $search = null,
+        ?string $genreSlug = null,
+        ?string $sourcePlatform = null
+    ): int {
+        [$whereSql, $params] = $this->buildCompletedFilterSql($search, $genreSlug, $sourcePlatform);
+
+        $stmt = $this->db->prepare("SELECT COUNT(*) FROM playlists p WHERE {$whereSql}");
+        foreach ($params as $placeholder => $value) {
+            $stmt->bindValue($placeholder, $value, PDO::PARAM_STR);
+        }
+        $stmt->execute();
+
+        return (int) $stmt->fetchColumn();
+    }
+
+    public function listCompleted(
+        int $limit = 12,
+        ?string $search = null,
+        string $sort = 'newest',
+        ?string $genreSlug = null,
+        ?string $sourcePlatform = null,
+        int $offset = 0
+    ): array {
         $limit = max(1, min(100, $limit));
+        $offset = max(0, min(10000, $offset));
+
+        [$whereSql, $params] = $this->buildCompletedFilterSql($search, $genreSlug, $sourcePlatform);
+
+        $orderBy = match ($sort) {
+            'tracks'     => 'saved_track_count DESC, p.track_count DESC, p.id DESC',
+            'match_rate' => 'match_ratio DESC, saved_track_count DESC, p.id DESC',
+            default      => 'p.id DESC',
+        };
 
         $stmt = $this->db->prepare(
             "SELECT
+                p.id,
                 p.slug,
                 p.title,
                 p.source_platform,
@@ -295,18 +416,31 @@ class PlaylistRepository
                 p.status,
                 p.track_count,
                 COUNT(pt.track_id) AS saved_track_count,
-                SUM(CASE WHEN t.spotify_id IS NOT NULL AND t.spotify_id != '' THEN 1 ELSE 0 END) AS spotify_matched_count,
-                SUM(CASE WHEN t.youtube_music_id IS NOT NULL AND t.youtube_music_id != '' THEN 1 ELSE 0 END) AS youtube_matched_count,
-                SUM(CASE WHEN t.apple_music_id IS NOT NULL AND t.apple_music_id != '' THEN 1 ELSE 0 END) AS apple_matched_count
+                COALESCE(SUM(CASE WHEN t.spotify_id IS NOT NULL AND t.spotify_id != '' THEN 1 ELSE 0 END), 0) AS spotify_matched_count,
+                COALESCE(SUM(CASE WHEN t.youtube_music_id IS NOT NULL AND t.youtube_music_id != '' THEN 1 ELSE 0 END), 0) AS youtube_matched_count,
+                COALESCE(SUM(CASE WHEN t.apple_music_id IS NOT NULL AND t.apple_music_id != '' THEN 1 ELSE 0 END), 0) AS apple_matched_count,
+                CASE
+                    WHEN COUNT(pt.track_id) > 0 THEN (
+                        COALESCE(SUM(CASE WHEN t.spotify_id IS NOT NULL AND t.spotify_id != '' THEN 1 ELSE 0 END), 0) +
+                        COALESCE(SUM(CASE WHEN t.youtube_music_id IS NOT NULL AND t.youtube_music_id != '' THEN 1 ELSE 0 END), 0) +
+                        COALESCE(SUM(CASE WHEN t.apple_music_id IS NOT NULL AND t.apple_music_id != '' THEN 1 ELSE 0 END), 0)
+                    ) / (COUNT(pt.track_id) * 3.0)
+                    ELSE 0
+                END AS match_ratio
              FROM playlists p
              LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
              LEFT JOIN tracks t ON t.id = pt.track_id
-             WHERE p.status = 'completed'
+             WHERE {$whereSql}
              GROUP BY p.id, p.slug, p.title, p.source_platform, p.source_url, p.cover_url, p.status, p.track_count
-             ORDER BY p.id DESC
-             LIMIT :limit"
+             ORDER BY {$orderBy}
+             LIMIT :limit OFFSET :offset"
         );
-        $stmt->bindValue(':limit', $limit, \PDO::PARAM_INT);
+
+        foreach ($params as $placeholder => $value) {
+            $stmt->bindValue($placeholder, $value, PDO::PARAM_STR);
+        }
+        $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+        $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
         $stmt->execute();
 
         return $stmt->fetchAll();
