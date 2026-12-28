@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ApiError, createPlaylist, getPlaylist } from './api/playlists';
+import { ApiError, createPlaylist, getPlaylist, listPlaylists } from './api/playlists';
 import { ImportResultBanner } from './components/ImportResultBanner';
+import { PlaylistCard } from './components/PlaylistCard';
 import { PlaylistForm } from './components/PlaylistForm';
 import { ProgressState } from './components/ProgressState';
+import { SpotifyImportModal } from './components/SpotifyImportModal';
 import { TrackList } from './components/TrackList';
+import { YouTubeImportModal } from './components/YouTubeImportModal';
 import { SLUG_PATTERN } from './utils/format';
 
 function getSlugFromPath(pathname) {
@@ -14,7 +17,7 @@ function getSlugFromPath(pathname) {
 function readImportResultFromSearch(search) {
   const params = new URLSearchParams(search);
   const status = params.get('import_status');
-  if (!['success', 'partial', 'cancelled', 'error'].includes(status)) {
+  if (!['success', 'partial', 'processing', 'cancelled', 'error'].includes(status)) {
     return null;
   }
 
@@ -23,13 +26,19 @@ function readImportResultFromSearch(search) {
     return Number.isFinite(value) && value > 0 ? value : 0;
   };
 
+  const rawPlatform = params.get('import_platform');
+  const platform = rawPlatform === 'youtube_music' ? 'youtube_music' : 'spotify';
+
   return {
     status,
-    platform: params.get('import_platform') || 'spotify',
+    platform,
     added: parseCount('import_added'),
     skipped: parseCount('import_skipped'),
     failed: parseCount('import_failed'),
+    remaining: parseCount('import_remaining'),
+    capped: parseCount('import_capped'),
     url: params.get('import_url') || '',
+    musicUrl: params.get('import_music_url') || '',
     message: params.get('import_message') || '',
   };
 }
@@ -58,6 +67,12 @@ export default function App() {
   const [retryError, setRetryError] = useState('');
   const [retrying, setRetrying] = useState(false);
   const [pollNonce, setPollNonce] = useState(0);
+
+  const [availablePlaylists, setAvailablePlaylists] = useState([]);
+  const [listLoading, setListLoading] = useState(false);
+  const [listError, setListError] = useState('');
+  const [cardImport, setCardImport] = useState(null);
+
   const [importResult, setImportResult] = useState(() =>
     readImportResultFromSearch(window.location.search)
   );
@@ -84,6 +99,38 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
+  // Load saved playlist cards when viewing the home page
+  useEffect(() => {
+    if (activeSlug) {
+      setCardImport(null);
+      return;
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+    setListLoading(true);
+    setListError('');
+
+    listPlaylists({ signal: controller.signal })
+      .then((items) => {
+        if (!cancelled) setAvailablePlaylists(items);
+      })
+      .catch((err) => {
+        if (!cancelled && err.name !== 'AbortError') {
+          setListError(err.message || 'Could not load saved playlists.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setListLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [activeSlug]);
+
+  // Poll individual playlist when on /p/:slug
   useEffect(() => {
     if (!activeSlug) {
       setPlaylist(null);
@@ -149,6 +196,7 @@ export default function App() {
     setPollWarning('');
     setRetryError('');
     setImportResult(null);
+    setCardImport(null);
     navigate(`/p/${data.slug}`);
   }
 
@@ -158,7 +206,14 @@ export default function App() {
     setPollWarning('');
     setRetryError('');
     setImportResult(null);
+    setCardImport(null);
     navigate('/');
+  }
+
+  function handleOpenTracks(targetPlaylist) {
+    setImportResult(null);
+    setCardImport(null);
+    navigate(`/p/${targetPlaylist.slug}`);
   }
 
   async function handleRetry() {
@@ -186,12 +241,18 @@ export default function App() {
     }
   }
 
+  const cardSpotifyMatched = Number(cardImport?.playlist?.spotify_matched_count) || 0;
+  const cardYouTubeMatched = Number(cardImport?.playlist?.youtube_matched_count) || 0;
+  const cardTotal = Number(cardImport?.playlist?.track_count) || 0;
+
   return (
     <div className="app-shell">
       <nav className="topbar">
         <button type="button" className="brand" onClick={handleBackHome}>
-          <span className="brand-dot" aria-hidden="true" />
-          Orpheus
+          <span className="brand-mark" aria-hidden="true">
+            <i className="fa-solid fa-wave-square" />
+          </span>
+          <span>Orpheus</span>
         </button>
       </nav>
 
@@ -204,7 +265,65 @@ export default function App() {
           />
         )}
 
-        {!activeSlug && <PlaylistForm onCreated={handleCreated} />}
+        {!activeSlug && (
+          <>
+            <PlaylistForm onCreated={handleCreated} />
+
+            <section className="library-section" aria-labelledby="library-heading">
+              <div className="section-header">
+                <div>
+                  <h2 id="library-heading">Available playlists</h2>
+                  <p className="muted-copy compact-copy">
+                    Import straight to Spotify or YouTube Music, or click Apple Music to browse
+                    every song in the playlist.
+                  </p>
+                </div>
+                {availablePlaylists.length > 0 && (
+                  <span className="count-chip">
+                    {availablePlaylists.length} {availablePlaylists.length === 1 ? 'playlist' : 'playlists'}
+                  </span>
+                )}
+              </div>
+
+              {listLoading && (
+                <div className="library-state">
+                  <i className="fa-solid fa-spinner fa-spin" aria-hidden="true" />
+                  <span>Loading playlists…</span>
+                </div>
+              )}
+
+              {!listLoading && listError && (
+                <div className="library-state is-error" role="alert">
+                  <i className="fa-solid fa-circle-exclamation" aria-hidden="true" />
+                  <span>{listError}</span>
+                </div>
+              )}
+
+              {!listLoading && !listError && availablePlaylists.length === 0 && (
+                <div className="library-state">
+                  <i className="fa-solid fa-compact-disc" aria-hidden="true" />
+                  <span>Paste a playlist link above to add your first card here.</span>
+                </div>
+              )}
+
+              {!listLoading && !listError && availablePlaylists.length > 0 && (
+                <div className="playlist-grid">
+                  {availablePlaylists.map((item) => (
+                    <PlaylistCard
+                      key={item.slug}
+                      playlist={item}
+                      onImportSpotify={(pl) => setCardImport({ platform: 'spotify', playlist: pl })}
+                      onImportYouTube={(pl) =>
+                        setCardImport({ platform: 'youtube_music', playlist: pl })
+                      }
+                      onOpenTracks={handleOpenTracks}
+                    />
+                  ))}
+                </div>
+              )}
+            </section>
+          </>
+        )}
 
         {activeSlug && loadError && (
           <section className="status-card">
@@ -266,6 +385,24 @@ export default function App() {
           <TrackList playlist={currentPlaylist} onBack={handleBackHome} />
         )}
       </main>
+
+      {cardImport?.platform === 'spotify' && (
+        <SpotifyImportModal
+          playlist={cardImport.playlist}
+          matchedCount={cardSpotifyMatched}
+          skippedCount={Math.max(0, cardTotal - cardSpotifyMatched)}
+          onClose={() => setCardImport(null)}
+        />
+      )}
+
+      {cardImport?.platform === 'youtube_music' && (
+        <YouTubeImportModal
+          playlist={cardImport.playlist}
+          matchedCount={cardYouTubeMatched}
+          skippedCount={Math.max(0, cardTotal - cardYouTubeMatched)}
+          onClose={() => setCardImport(null)}
+        />
+      )}
     </div>
   );
 }
