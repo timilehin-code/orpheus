@@ -58,7 +58,7 @@ export function ProgressState({ playlist, slug, onBack }) {
       )}
 
       <button type="button" className="ghost-btn" onClick={onBack}>
-        Convert another playlist
+        Create another playlist
       </button>
     </section>
   );
