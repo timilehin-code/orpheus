@@ -105,6 +105,17 @@ export function TrackList({ playlist, onBack }) {
             <span>Source: {sourceMeta.label}</span>
           </span>
           <h1>{playlist.title || 'Untitled Playlist'}</h1>
+
+          {Array.isArray(playlist.genres) && playlist.genres.length > 0 && (
+            <div className="genre-tags detail-genre-tags" aria-label="Playlist genres">
+              {playlist.genres.map((genre) => (
+                <span key={genre.slug} className="genre-tag">
+                  {genre.name}
+                </span>
+              ))}
+            </div>
+          )}
+
           <p className="muted-copy">
             {tracks.length} {tracks.length === 1 ? 'track' : 'tracks'} • Solid pills open the exact
             song; dashed pills open a pre-filled search.
