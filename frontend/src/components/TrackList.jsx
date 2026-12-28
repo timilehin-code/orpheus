@@ -1,14 +1,12 @@
 import { useState } from 'react';
-import {
-  buildSpotifyTrackUrlList,
-  buildYouTubeQueueBatches,
-  downloadPlaylistCsv,
-} from '../utils/export';
+import { buildSpotifyTrackUrlList, buildYouTubeQueueBatches } from '../utils/export';
 import { formatDuration, getPlatformMeta, safeHttpUrl } from '../utils/format';
 import { AppleMusicIcon, SpotifyIcon, YouTubeMusicIcon } from './PlatformIcons';
 import { SpotifyImportModal } from './SpotifyImportModal';
+import { YouTubeImportModal } from './YouTubeImportModal';
 
 const SPOTIFY_ID_PATTERN = /^[a-zA-Z0-9]+$/;
+const YOUTUBE_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
 
 const PLATFORM_BUTTONS = [
   { key: 'spotify', label: 'Spotify', Icon: SpotifyIcon },
@@ -22,10 +20,9 @@ function Artwork({ src, alt, className }) {
   const failed = !safeSrc || failedSrc === safeSrc;
 
   if (failed) {
-    const initial = (alt || '?').trim().charAt(0).toUpperCase() || '?';
     return (
       <div className={`${className} artwork-fallback`} aria-hidden="true">
-        {initial}
+        <i className="fa-solid fa-music" />
       </div>
     );
   }
@@ -45,6 +42,7 @@ export function TrackList({ playlist, onBack }) {
   const [copied, setCopied] = useState(false);
   const [spotifyCopied, setSpotifyCopied] = useState(false);
   const [showSpotifyModal, setShowSpotifyModal] = useState(false);
+  const [showYouTubeModal, setShowYouTubeModal] = useState(false);
 
   const sourceMeta = getPlatformMeta(playlist.source_platform);
   const originalUrl = safeHttpUrl(playlist.source_url);
@@ -56,6 +54,12 @@ export function TrackList({ playlist, onBack }) {
     (track) => typeof track?.spotify_id === 'string' && SPOTIFY_ID_PATTERN.test(track.spotify_id)
   ).length;
   const skippedSpotifyCount = Math.max(0, tracks.length - matchedSpotifyCount);
+
+  const matchedYouTubeCount = tracks.filter(
+    (track) =>
+      typeof track?.youtube_music_id === 'string' && YOUTUBE_ID_PATTERN.test(track.youtube_music_id)
+  ).length;
+  const skippedYouTubeCount = Math.max(0, tracks.length - matchedYouTubeCount);
 
   async function handleCopyLink() {
     const shareUrl = `${window.location.origin}/p/${playlist.slug}`;
@@ -81,6 +85,11 @@ export function TrackList({ playlist, onBack }) {
 
   return (
     <section className="playlist-view">
+      <button type="button" className="back-link-btn" onClick={onBack}>
+        <i className="fa-solid fa-arrow-left" aria-hidden="true" />
+        <span>All playlists</span>
+      </button>
+
       <header className="playlist-header">
         <Artwork
           src={playlist.cover_url}
@@ -89,18 +98,22 @@ export function TrackList({ playlist, onBack }) {
         />
 
         <div className="playlist-meta">
-          <span className="source-badge" style={{ '--badge-color': sourceMeta.accent }}>
-            Source: {sourceMeta.label}
+          <span className="source-badge" data-platform={playlist.source_platform || 'unknown'}>
+            {playlist.source_platform === 'spotify' && <SpotifyIcon size={13} />}
+            {playlist.source_platform === 'apple_music' && <AppleMusicIcon size={13} />}
+            {playlist.source_platform === 'youtube_music' && <YouTubeMusicIcon size={13} />}
+            <span>Source: {sourceMeta.label}</span>
           </span>
           <h1>{playlist.title || 'Untitled Playlist'}</h1>
           <p className="muted-copy">
-            {tracks.length} {tracks.length === 1 ? 'track' : 'tracks'} • Solid buttons open the
-            exact track; dashed buttons open a pre-filled search.
+            {tracks.length} {tracks.length === 1 ? 'track' : 'tracks'} • Solid pills open the exact
+            song; dashed pills open a pre-filled search.
           </p>
 
           <div className="header-actions">
             <button type="button" className="primary-btn" onClick={handleCopyLink}>
-              {copied ? 'Link copied' : 'Copy share link'}
+              <i className={`fa-solid ${copied ? 'fa-check' : 'fa-link'}`} aria-hidden="true" />
+              <span>{copied ? 'Link copied' : 'Copy share link'}</span>
             </button>
             {originalUrl && (
               <a
@@ -109,12 +122,10 @@ export function TrackList({ playlist, onBack }) {
                 target="_blank"
                 rel="noopener noreferrer"
               >
-                Open original
+                <i className="fa-solid fa-arrow-up-right-from-square" aria-hidden="true" />
+                <span>Open original</span>
               </a>
             )}
-            <button type="button" className="ghost-btn" onClick={onBack}>
-              New link
-            </button>
           </div>
         </div>
       </header>
@@ -124,19 +135,34 @@ export function TrackList({ playlist, onBack }) {
           <button
             type="button"
             className="spotify-import-btn"
-            onClick={() => setShowSpotifyModal(true)}
+            onClick={() => {
+              setShowYouTubeModal(false);
+              setShowSpotifyModal(true);
+            }}
             disabled={matchedSpotifyCount === 0}
-            title={
-              matchedSpotifyCount === 0
-                ? 'No tracks in this playlist have a Spotify match'
-                : 'Create this playlist in your Spotify account'
-            }
           >
             <SpotifyIcon size={15} />
             <span>
               {matchedSpotifyCount > 0
                 ? `Import to Spotify (${matchedSpotifyCount})`
                 : 'No Spotify matches'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="youtube-import-btn"
+            onClick={() => {
+              setShowSpotifyModal(false);
+              setShowYouTubeModal(true);
+            }}
+            disabled={matchedYouTubeCount === 0}
+          >
+            <YouTubeMusicIcon size={15} />
+            <span>
+              {matchedYouTubeCount > 0
+                ? `Import to YouTube Music (${matchedYouTubeCount})`
+                : 'No YouTube matches'}
             </span>
           </button>
 
@@ -159,14 +185,10 @@ export function TrackList({ playlist, onBack }) {
 
           {spotifyUrlList && (
             <button type="button" className="ghost-btn" onClick={handleCopySpotifyLinks}>
-              <SpotifyIcon size={15} />
+              <i className={`fa-solid ${spotifyCopied ? 'fa-check' : 'fa-copy'}`} aria-hidden="true" />
               <span>{spotifyCopied ? 'Copied for Spotify Desktop' : 'Copy Spotify links'}</span>
             </button>
           )}
-
-          <button type="button" className="ghost-btn" onClick={() => downloadPlaylistCsv(playlist)}>
-            Export CSV
-          </button>
         </div>
       )}
 
@@ -220,7 +242,7 @@ export function TrackList({ playlist, onBack }) {
                           : `Search ${track.title} on ${label}`
                       }
                     >
-                      <Icon size={15} />
+                      <Icon size={14} />
                       <span>{matched ? label.split(' ')[0] : 'Search'}</span>
                     </a>
                   );
@@ -237,6 +259,15 @@ export function TrackList({ playlist, onBack }) {
           matchedCount={matchedSpotifyCount}
           skippedCount={skippedSpotifyCount}
           onClose={() => setShowSpotifyModal(false)}
+        />
+      )}
+
+      {showYouTubeModal && (
+        <YouTubeImportModal
+          playlist={playlist}
+          matchedCount={matchedYouTubeCount}
+          skippedCount={skippedYouTubeCount}
+          onClose={() => setShowYouTubeModal(false)}
         />
       )}
     </section>
