@@ -149,7 +149,7 @@ export function SpotifyImportModal({ playlist, matchedCount, skippedCount, onClo
                 />
                 <div>
                   <strong>Private</strong>
-                  <span>Only visible to you (recommended)</span>
+                  <span>Only visible to you </span>
                 </div>
               </label>
 
