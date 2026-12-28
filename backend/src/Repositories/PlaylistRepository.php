@@ -227,7 +227,7 @@ class PlaylistRepository
         ]);
     }
 
-   public function markCompleted(
+    public function markCompleted(
         int $id,
         string $title,
         ?string $coverUrl,
@@ -279,6 +279,36 @@ class PlaylistRepository
              ORDER BY pt.position ASC'
         );
         $stmt->execute(['playlist_id' => $playlistId]);
+        return $stmt->fetchAll();
+    }
+    public function listCompleted(int $limit = 24): array
+    {
+        $limit = max(1, min(100, $limit));
+
+        $stmt = $this->db->prepare(
+            "SELECT
+                p.slug,
+                p.title,
+                p.source_platform,
+                p.source_url,
+                p.cover_url,
+                p.status,
+                p.track_count,
+                COUNT(pt.track_id) AS saved_track_count,
+                SUM(CASE WHEN t.spotify_id IS NOT NULL AND t.spotify_id != '' THEN 1 ELSE 0 END) AS spotify_matched_count,
+                SUM(CASE WHEN t.youtube_music_id IS NOT NULL AND t.youtube_music_id != '' THEN 1 ELSE 0 END) AS youtube_matched_count,
+                SUM(CASE WHEN t.apple_music_id IS NOT NULL AND t.apple_music_id != '' THEN 1 ELSE 0 END) AS apple_matched_count
+             FROM playlists p
+             LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
+             LEFT JOIN tracks t ON t.id = pt.track_id
+             WHERE p.status = 'completed'
+             GROUP BY p.id, p.slug, p.title, p.source_platform, p.source_url, p.cover_url, p.status, p.track_count
+             ORDER BY p.id DESC
+             LIMIT :limit"
+        );
+        $stmt->bindValue(':limit', $limit, \PDO::PARAM_INT);
+        $stmt->execute();
+
         return $stmt->fetchAll();
     }
 }
