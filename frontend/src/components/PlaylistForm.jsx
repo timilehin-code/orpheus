@@ -54,7 +54,7 @@ export function PlaylistForm({ onCreated }) {
           type="url"
           inputMode="url"
           autoComplete="off"
-          placeholder="https://open.spotify.com/playlist/..."
+          placeholder="E.g., https://open.spotify.com/playlist/..."
           value={url}
           onChange={(e) => {
             setUrl(e.target.value);
@@ -63,7 +63,7 @@ export function PlaylistForm({ onCreated }) {
           disabled={submitting}
         />
         <button type="submit" disabled={submitting}>
-          {submitting ? 'Starting…' : 'Convert playlist'}
+          {submitting ? 'Starting…' : 'Create playlist'}
         </button>
       </form>
 
