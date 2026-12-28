@@ -246,4 +246,29 @@ class PlaylistController
         http_response_code($status);
         echo json_encode($data, JSON_UNESCAPED_SLASHES);
     }
+
+    public function index(): void
+    {
+        $rows = $this->playlists->listCompleted(24);
+        $items = array_map(static function (array $row): array {
+            $savedCount = (int) ($row['saved_track_count'] ?? 0);
+            $trackCount = $savedCount > 0 ? $savedCount : (int) ($row['track_count'] ?? 0);
+
+            return [
+                'slug'                  => (string) $row['slug'],
+                'title'                 => (string) ($row['title'] ?? 'Untitled Playlist'),
+                'source_platform'       => (string) ($row['source_platform'] ?? ''),
+                'source_url'            => (string) ($row['source_url'] ?? ''),
+                'cover_url'             => $row['cover_url'] !== null ? (string) $row['cover_url'] : null,
+                'status'                => (string) $row['status'],
+                'track_count'           => $trackCount,
+                'spotify_matched_count' => (int) ($row['spotify_matched_count'] ?? 0),
+                'youtube_matched_count' => (int) ($row['youtube_matched_count'] ?? 0),
+                'apple_matched_count'   => (int) ($row['apple_matched_count'] ?? 0),
+            ];
+        }, $rows);
+
+        http_response_code(200);
+        echo json_encode(['playlists' => $items], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    }
 }
