@@ -18,6 +18,22 @@ export function PlaylistCard({ playlist, onImportSpotify, onImportYouTube, onOpe
   const trackCount = Number(playlist.track_count) || 0;
   const spotifyCount = Number(playlist.spotify_matched_count) || 0;
   const youtubeCount = Number(playlist.youtube_matched_count) || 0;
+  const appleCount = Number(playlist.apple_matched_count) || 0;
+
+  const rawMatchRate = Number(playlist.match_rate);
+  const matchRate = Number.isFinite(rawMatchRate)
+    ? Math.max(0, Math.min(100, Math.round(rawMatchRate)))
+    : trackCount > 0
+      ? Math.min(100, Math.round(((spotifyCount + youtubeCount + appleCount) / (trackCount * 3)) * 100))
+      : 0;
+
+  const matchTier = matchRate >= 85 ? 'is-high' : matchRate >= 50 ? 'is-mid' : 'is-low';
+  const matchIcon =
+    matchRate >= 85
+      ? 'fa-circle-check'
+      : matchRate >= 50
+        ? 'fa-circle-half-stroke'
+        : 'fa-circle-exclamation';
 
   return (
     <article className="playlist-card">
@@ -40,6 +56,7 @@ export function PlaylistCard({ playlist, onImportSpotify, onImportYouTube, onOpe
               onError={() => setFailedSrc(coverSrc)}
             />
           )}
+
           <span
             className="card-source-badge"
             data-platform={playlist.source_platform || 'unknown'}
@@ -47,6 +64,17 @@ export function PlaylistCard({ playlist, onImportSpotify, onImportYouTube, onOpe
             <SourceIcon platform={playlist.source_platform} />
             <span>{sourceMeta.label}</span>
           </span>
+
+          {trackCount > 0 && (
+            <span
+              className={`card-match-badge ${matchTier}`}
+              title={`Match breakdown — Spotify: ${spotifyCount}/${trackCount}, YouTube Music: ${youtubeCount}/${trackCount}, Apple Music: ${appleCount}/${trackCount}`}
+              aria-label={`${matchRate}% matched across Spotify, YouTube Music, and Apple Music`}
+            >
+              <i className={`fa-solid ${matchIcon}`} aria-hidden="true" />
+              <span>{matchRate}% matched</span>
+            </span>
+          )}
         </div>
 
         <div className="playlist-card-body">
@@ -54,6 +82,16 @@ export function PlaylistCard({ playlist, onImportSpotify, onImportYouTube, onOpe
           <p className="card-track-count">
             {trackCount} {trackCount === 1 ? 'track' : 'tracks'}
           </p>
+
+          {Array.isArray(playlist.genres) && playlist.genres.length > 0 && (
+            <div className="genre-tags" aria-label="Playlist genres">
+              {playlist.genres.map((genre) => (
+                <span key={genre.slug} className="genre-tag">
+                  {genre.name}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
       </button>
 
