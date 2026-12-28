@@ -13,6 +13,8 @@ use App\Repositories\RateLimitRepository;
 use App\Services\SpotifyImporter;
 use App\Services\SpotifyOAuthClient;
 use App\Services\WorkerDispatcher;
+use App\Services\YouTubeImporter;
+use App\Services\YouTubeOAuthClient;
 
 $pdo = getDatabaseConnection();
 
@@ -41,7 +43,9 @@ $importController = new ImportController(
     new OAuthStateRepository($pdo),
     $rateLimitRepo,
     new SpotifyOAuthClient(),
-    new SpotifyImporter()
+    new SpotifyImporter(),
+    new YouTubeOAuthClient(),
+    new YouTubeImporter()
 );
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -51,7 +55,10 @@ if ($method === 'POST' && preg_match('#/api/playlists/?$#', $path)) {
     $playlistController->store();
     exit;
 }
-
+if ($method === 'GET' && preg_match('#/api/playlists/?$#', $path)) {
+    $playlistController->index();
+    exit;
+}
 if ($method === 'GET' && preg_match('#/api/playlists/([a-f0-9]{8})/?$#', $path, $matches)) {
     $playlistController->show($matches[1]);
     exit;
@@ -64,6 +71,16 @@ if ($method === 'POST' && preg_match('#/api/imports/spotify/start/?$#', $path)) 
 
 if ($method === 'GET' && preg_match('#/api/imports/spotify/callback/?$#', $path)) {
     $importController->spotifyCallback();
+    exit;
+}
+
+if ($method === 'POST' && preg_match('#/api/imports/youtube/start/?$#', $path)) {
+    $importController->startYouTube();
+    exit;
+}
+
+if ($method === 'GET' && preg_match('#/api/imports/youtube/callback/?$#', $path)) {
+    $importController->youtubeCallback();
     exit;
 }
 
