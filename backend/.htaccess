@@ -1,0 +1,18 @@
+Options -Indexes
+
+# Block hidden files (.env, .git, .htaccess)
+<FilesMatch "^\.">
+    Require all denied
+</FilesMatch>
+
+# Block scripts, logs, SQL dumps, and Composer metadata
+<FilesMatch "\.(env|ini|log|sql|ps1|sh|md|lock)$">
+    Require all denied
+</FilesMatch>
+
+<Files "composer.json">
+    Require all denied
+</Files>
+
+# Block direct access to PHP source directories outside public/
+RedirectMatch 403 ^/orpheus/backend/(config|src|vendor|logs|storage)(/|$)
