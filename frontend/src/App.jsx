@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, createPlaylist, getPlaylist, listPlaylists } from './api/playlists';
 import { ImportResultBanner } from './components/ImportResultBanner';
+import { AppleMusicIcon, SpotifyIcon, YouTubeMusicIcon } from './components/PlatformIcons';
 import { PlaylistCard } from './components/PlaylistCard';
 import { PlaylistForm } from './components/PlaylistForm';
 import { ProgressState } from './components/ProgressState';
@@ -8,6 +9,41 @@ import { SpotifyImportModal } from './components/SpotifyImportModal';
 import { TrackList } from './components/TrackList';
 import { YouTubeImportModal } from './components/YouTubeImportModal';
 import { SLUG_PATTERN } from './utils/format';
+
+const PAGE_SIZE = 12;
+
+const SOURCE_PLATFORMS = [
+  { key: 'all', label: 'All sources', Icon: null },
+  { key: 'spotify', label: 'Spotify', Icon: SpotifyIcon },
+  { key: 'apple_music', label: 'Apple Music', Icon: AppleMusicIcon },
+  { key: 'youtube_music', label: 'YouTube Music', Icon: YouTubeMusicIcon },
+];
+
+const EMPTY_PAGINATION = {
+  total: 0,
+  limit: PAGE_SIZE,
+  offset: 0,
+  hasMore: false,
+  nextOffset: null,
+};
+
+function mergeGenres(prev, items) {
+  const map = new Map(prev.map((genre) => [genre.slug, genre]));
+  let changed = false;
+
+  for (const item of items) {
+    for (const genre of Array.isArray(item.genres) ? item.genres : []) {
+      if (genre?.slug && !map.has(genre.slug)) {
+        map.set(genre.slug, genre);
+        changed = true;
+      }
+    }
+  }
+
+  return changed
+    ? [...map.values()].sort((a, b) => a.name.localeCompare(b.name))
+    : prev;
+}
 
 function getSlugFromPath(pathname) {
   const match = pathname.match(/^\/p\/([^/]+)\/?$/);
@@ -69,22 +105,53 @@ export default function App() {
   const [pollNonce, setPollNonce] = useState(0);
 
   const [availablePlaylists, setAvailablePlaylists] = useState([]);
+  const [pagination, setPagination] = useState(EMPTY_PAGINATION);
+  const [knownGenres, setKnownGenres] = useState([]);
   const [listLoading, setListLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState('');
+  const [hasLoadedList, setHasLoadedList] = useState(false);
   const [listError, setListError] = useState('');
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [sortBy, setSortBy] = useState('newest');
+  const [activeGenre, setActiveGenre] = useState('all');
+  const [activePlatform, setActivePlatform] = useState('all');
   const [cardImport, setCardImport] = useState(null);
 
   const [importResult, setImportResult] = useState(() =>
     readImportResultFromSearch(window.location.search)
   );
 
+  const loadMoreAbortRef = useRef(null);
+
   const activeSlug = getSlugFromPath(pathname);
   const currentPlaylist = playlist?.slug === activeSlug ? playlist : null;
+  const hasActiveFilters = Boolean(
+    debouncedQuery || activeGenre !== 'all' || activePlatform !== 'all'
+  );
 
   useEffect(() => {
     if (importResult) {
       stripImportParamsFromUrl();
     }
   }, [importResult]);
+
+  // Debounce search input (clearing resets immediately)
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      setDebouncedQuery('');
+      return undefined;
+    }
+
+    const timerId = window.setTimeout(() => {
+      setDebouncedQuery(trimmed);
+    }, 250);
+
+    return () => window.clearTimeout(timerId);
+  }, [searchQuery]);
 
   const navigate = useCallback((nextPath) => {
     if (window.location.pathname !== nextPath) {
@@ -99,25 +166,43 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  // Load saved playlist cards when viewing the home page
+  // Load first page of playlists whenever filters or sorting change
   useEffect(() => {
     if (activeSlug) {
       setCardImport(null);
-      return;
+      return undefined;
     }
+
+    loadMoreAbortRef.current?.abort();
+    loadMoreAbortRef.current = null;
+    setLoadingMore(false);
+    setLoadMoreError('');
 
     let cancelled = false;
     const controller = new AbortController();
     setListLoading(true);
     setListError('');
 
-    listPlaylists({ signal: controller.signal })
-      .then((items) => {
-        if (!cancelled) setAvailablePlaylists(items);
+    listPlaylists({
+      q: debouncedQuery,
+      sort: sortBy,
+      genre: activeGenre,
+      platform: activePlatform,
+      limit: PAGE_SIZE,
+      offset: 0,
+      signal: controller.signal,
+    })
+      .then(({ playlists: items, pagination: nextPagination }) => {
+        if (cancelled) return;
+        setAvailablePlaylists(items);
+        setPagination(nextPagination);
+        setHasLoadedList(true);
+        setKnownGenres((prev) => mergeGenres(prev, items));
       })
       .catch((err) => {
         if (!cancelled && err.name !== 'AbortError') {
           setListError(err.message || 'Could not load saved playlists.');
+          setHasLoadedList(true);
         }
       })
       .finally(() => {
@@ -127,8 +212,9 @@ export default function App() {
     return () => {
       cancelled = true;
       controller.abort();
+      loadMoreAbortRef.current?.abort();
     };
-  }, [activeSlug]);
+  }, [activeSlug, debouncedQuery, sortBy, activeGenre, activePlatform]);
 
   // Poll individual playlist when on /p/:slug
   useEffect(() => {
@@ -137,7 +223,7 @@ export default function App() {
       setLoadError(null);
       setPollWarning('');
       setRetryError('');
-      return;
+      return undefined;
     }
 
     if (!SLUG_PATTERN.test(activeSlug)) {
@@ -145,7 +231,7 @@ export default function App() {
       setLoadError('That playlist link is not valid.');
       setPollWarning('');
       setRetryError('');
-      return;
+      return undefined;
     }
 
     let cancelled = false;
@@ -190,24 +276,88 @@ export default function App() {
     };
   }, [activeSlug, pollNonce]);
 
+  async function handleLoadMore() {
+    if (loadingMore || listLoading || !pagination.hasMore || pagination.nextOffset === null) {
+      return;
+    }
+
+    loadMoreAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadMoreAbortRef.current = controller;
+
+    setLoadingMore(true);
+    setLoadMoreError('');
+
+    try {
+      const { playlists: nextItems, pagination: nextPagination } = await listPlaylists({
+        q: debouncedQuery,
+        sort: sortBy,
+        genre: activeGenre,
+        platform: activePlatform,
+        limit: PAGE_SIZE,
+        offset: pagination.nextOffset,
+        signal: controller.signal,
+      });
+
+      if (controller.signal.aborted) return;
+
+      setAvailablePlaylists((prev) => {
+        const seen = new Set(prev.map((item) => item.slug));
+        const fresh = nextItems.filter((item) => item?.slug && !seen.has(item.slug));
+        return [...prev, ...fresh];
+      });
+      setPagination(nextPagination);
+      setKnownGenres((prev) => mergeGenres(prev, nextItems));
+    } catch (err) {
+      if (err.name !== 'AbortError') {
+        setLoadMoreError(err.message || 'Could not load more playlists. Please try again.');
+      }
+    } finally {
+      if (loadMoreAbortRef.current === controller) {
+        loadMoreAbortRef.current = null;
+        setLoadingMore(false);
+      }
+    }
+  }
+
   function handleCreated(data) {
+    loadMoreAbortRef.current?.abort();
     setPlaylist(data);
     setLoadError(null);
     setPollWarning('');
     setRetryError('');
     setImportResult(null);
     setCardImport(null);
+    setSearchQuery('');
+    setDebouncedQuery('');
+    setActiveGenre('all');
+    setActivePlatform('all');
+    setLoadMoreError('');
     navigate(`/p/${data.slug}`);
   }
 
   function handleBackHome() {
+    loadMoreAbortRef.current?.abort();
     setPlaylist(null);
     setLoadError(null);
     setPollWarning('');
     setRetryError('');
     setImportResult(null);
     setCardImport(null);
+    setSearchQuery('');
+    setDebouncedQuery('');
+    setSortBy('newest');
+    setActiveGenre('all');
+    setActivePlatform('all');
+    setLoadMoreError('');
     navigate('/');
+  }
+
+  function handleClearFilters() {
+    setSearchQuery('');
+    setDebouncedQuery('');
+    setActiveGenre('all');
+    setActivePlatform('all');
   }
 
   function handleOpenTracks(targetPlaylist) {
@@ -221,8 +371,12 @@ export default function App() {
     setRetrying(true);
     setRetryError('');
 
+    const existingGenres = Array.isArray(currentPlaylist.genres)
+      ? currentPlaylist.genres.map((genre) => genre.slug)
+      : [];
+
     try {
-      const updated = await createPlaylist(currentPlaylist.source_url);
+      const updated = await createPlaylist(currentPlaylist.source_url, existingGenres);
       setPlaylist((prev) => ({
         ...(prev?.slug === activeSlug ? prev : {}),
         ...updated,
@@ -241,6 +395,9 @@ export default function App() {
     }
   }
 
+  const showControls =
+    hasLoadedList && (availablePlaylists.length > 0 || hasActiveFilters || searchQuery !== '');
+  const remainingCount = Math.max(0, pagination.total - availablePlaylists.length);
   const cardSpotifyMatched = Number(cardImport?.playlist?.spotify_matched_count) || 0;
   const cardYouTubeMatched = Number(cardImport?.playlist?.youtube_matched_count) || 0;
   const cardTotal = Number(cardImport?.playlist?.track_count) || 0;
@@ -278,48 +435,207 @@ export default function App() {
                     every song in the playlist.
                   </p>
                 </div>
-                {availablePlaylists.length > 0 && (
-                  <span className="count-chip">
-                    {availablePlaylists.length} {availablePlaylists.length === 1 ? 'playlist' : 'playlists'}
+                {hasLoadedList && (availablePlaylists.length > 0 || hasActiveFilters) && (
+                  <span className="count-chip" aria-live="polite">
+                    {pagination.total > availablePlaylists.length
+                      ? `${availablePlaylists.length} of ${pagination.total} playlists`
+                      : `${availablePlaylists.length} ${availablePlaylists.length === 1 ? 'playlist' : 'playlists'}`}
                   </span>
                 )}
               </div>
 
-              {listLoading && (
+              {showControls && (
+                <>
+                  <div className="library-controls">
+                    <div className="library-search-wrap">
+                      <i
+                        className={`fa-solid ${listLoading ? 'fa-spinner fa-spin' : 'fa-magnifying-glass'} library-search-icon`}
+                        aria-hidden="true"
+                      />
+                      <label htmlFor="library-search" className="sr-only">
+                        Search playlists by title, song, or artist
+                      </label>
+                      <input
+                        id="library-search"
+                        type="search"
+                        placeholder="Search by playlist, track, or artist…"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                      />
+                      {searchQuery && (
+                        <button
+                          type="button"
+                          className="library-search-clear"
+                          aria-label="Clear search"
+                          onClick={() => {
+                            setSearchQuery('');
+                            setDebouncedQuery('');
+                          }}
+                        >
+                          &times;
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="library-sort-wrap">
+                      <label htmlFor="library-sort">Sort</label>
+                      <select
+                        id="library-sort"
+                        value={sortBy}
+                        onChange={(e) => setSortBy(e.target.value)}
+                      >
+                        <option value="newest">Newest</option>
+                        <option value="tracks">Most tracks</option>
+                        <option value="match_rate">Highest match rate</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div
+                    className="platform-filter-bar"
+                    role="group"
+                    aria-label="Filter playlists by source platform"
+                  >
+                    {SOURCE_PLATFORMS.map(({ key, label, Icon }) => {
+                      const selected = activePlatform === key;
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          aria-pressed={selected}
+                          data-platform={key}
+                          className={`platform-chip ${selected ? 'is-selected' : ''}`}
+                          onClick={() => setActivePlatform(key)}
+                        >
+                          {Icon && <Icon size={14} />}
+                          <span>{label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+
+              {knownGenres.length > 0 && (
+                <div
+                  className="genre-filter-bar"
+                  role="group"
+                  aria-label="Filter playlists by genre"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={activeGenre === 'all'}
+                    className={`genre-chip ${activeGenre === 'all' ? 'is-selected' : ''}`}
+                    onClick={() => setActiveGenre('all')}
+                  >
+                    All genres
+                  </button>
+                  {knownGenres.map((genre) => (
+                    <button
+                      key={genre.slug}
+                      type="button"
+                      aria-pressed={activeGenre === genre.slug}
+                      className={`genre-chip ${activeGenre === genre.slug ? 'is-selected' : ''}`}
+                      onClick={() => setActiveGenre(genre.slug)}
+                    >
+                      {genre.name}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {!hasLoadedList && listLoading && (
                 <div className="library-state">
                   <i className="fa-solid fa-spinner fa-spin" aria-hidden="true" />
                   <span>Loading playlists…</span>
                 </div>
               )}
 
-              {!listLoading && listError && (
+              {listError && (
                 <div className="library-state is-error" role="alert">
                   <i className="fa-solid fa-circle-exclamation" aria-hidden="true" />
                   <span>{listError}</span>
                 </div>
               )}
 
-              {!listLoading && !listError && availablePlaylists.length === 0 && (
+              {hasLoadedList && !listLoading && !listError && availablePlaylists.length === 0 && (
                 <div className="library-state">
-                  <i className="fa-solid fa-compact-disc" aria-hidden="true" />
-                  <span>Paste a playlist link above to add your first card here.</span>
+                  {hasActiveFilters ? (
+                    <>
+                      <span>No playlists match your current filters.</span>
+                      <button
+                        type="button"
+                        className="ghost-btn compact"
+                        onClick={handleClearFilters}
+                      >
+                        Clear filters
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <i className="fa-solid fa-compact-disc" aria-hidden="true" />
+                      <span>Paste a playlist link above to add your first card here.</span>
+                    </>
+                  )}
                 </div>
               )}
 
-              {!listLoading && !listError && availablePlaylists.length > 0 && (
-                <div className="playlist-grid">
-                  {availablePlaylists.map((item) => (
-                    <PlaylistCard
-                      key={item.slug}
-                      playlist={item}
-                      onImportSpotify={(pl) => setCardImport({ platform: 'spotify', playlist: pl })}
-                      onImportYouTube={(pl) =>
-                        setCardImport({ platform: 'youtube_music', playlist: pl })
-                      }
-                      onOpenTracks={handleOpenTracks}
-                    />
-                  ))}
-                </div>
+              {!listError && availablePlaylists.length > 0 && (
+                <>
+                  <div className={`playlist-grid ${listLoading ? 'is-updating' : ''}`}>
+                    {availablePlaylists.map((item) => (
+                      <PlaylistCard
+                        key={item.slug}
+                        playlist={item}
+                        onImportSpotify={(pl) =>
+                          setCardImport({ platform: 'spotify', playlist: pl })
+                        }
+                        onImportYouTube={(pl) =>
+                          setCardImport({ platform: 'youtube_music', playlist: pl })
+                        }
+                        onOpenTracks={handleOpenTracks}
+                      />
+                    ))}
+                  </div>
+
+                  {(pagination.hasMore || loadMoreError || availablePlaylists.length > PAGE_SIZE) && (
+                    <div className="load-more-wrap">
+                      {loadMoreError && (
+                        <p className="inline-error load-more-error" role="alert">
+                          {loadMoreError}
+                        </p>
+                      )}
+
+                      {pagination.hasMore ? (
+                        <button
+                          type="button"
+                          className="load-more-btn"
+                          disabled={loadingMore || listLoading}
+                          onClick={handleLoadMore}
+                        >
+                          {loadingMore ? (
+                            <>
+                              <i className="fa-solid fa-spinner fa-spin" aria-hidden="true" />
+                              <span>Loading more…</span>
+                            </>
+                          ) : (
+                            <>
+                              <span>
+                                Load more playlists
+                                {remainingCount > 0 ? ` (${remainingCount} remaining)` : ''}
+                              </span>
+                              <i className="fa-solid fa-chevron-down" aria-hidden="true" />
+                            </>
+                          )}
+                        </button>
+                      ) : (
+                        <p className="load-more-status">
+                          Showing all {availablePlaylists.length} playlists
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </>
               )}
             </section>
           </>
