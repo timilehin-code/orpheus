@@ -1,53 +1,114 @@
-import { useEffect, useState } from 'react';
-import { ApiError, startSpotifyImport } from '../api/playlists';
+import { useEffect, useMemo, useState } from 'react';
+import { ApiError, getPlaylist, startSpotifyImport } from '../api/playlists';
+import { analyzeTracksForImport, validateOAuthRedirectUrl } from '../utils/importTracks';
+import { ImportTrackPicker } from './ImportTrackPicker';
 import { SpotifyIcon } from './PlatformIcons';
 
-function isValidSpotifyAuthUrl(rawUrl) {
-  if (typeof rawUrl !== 'string' || rawUrl.trim() === '') {
-    return false;
-  }
+const MAX_TITLE_LENGTH = 100;
 
-  try {
-    const parsed = new URL(rawUrl);
-    return (
-      parsed.protocol === 'https:' &&
-      parsed.hostname === 'accounts.spotify.com' &&
-      parsed.pathname === '/authorize'
-    );
-  } catch {
-    return false;
-  }
-}
+export function SpotifyImportModal({ playlist, matchedCount = 0, skippedCount = 0, onClose }) {
+  const preloadedTracks = Array.isArray(playlist?.tracks) ? playlist.tracks : null;
 
-export function SpotifyImportModal({ playlist, matchedCount, skippedCount, onClose }) {
-  const [title, setTitle] = useState(() => (playlist.title || 'Orpheus Playlist').slice(0, 100));
+  const [tracks, setTracks] = useState(() => preloadedTracks ?? []);
+  const [loadingTracks, setLoadingTracks] = useState(() => preloadedTracks === null);
+  const [tracksError, setTracksError] = useState('');
+  const [reloadNonce, setReloadNonce] = useState(0);
+
+  const [title, setTitle] = useState(() => (playlist?.title || 'Imported Playlist').slice(0, MAX_TITLE_LENGTH));
   const [isPublic, setIsPublic] = useState(false);
+  const [skipDuplicates, setSkipDuplicates] = useState(true);
+  const [excludedPositions, setExcludedPositions] = useState(() => new Set());
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
+  // Load full tracklist when opened from a home page card (summary only)
   useEffect(() => {
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
+    if (preloadedTracks !== null) {
+      setTracks(preloadedTracks);
+      setLoadingTracks(false);
+      setTracksError('');
+      return undefined;
+    }
 
-    function handleKeyDown(event) {
+    let cancelled = false;
+    const controller = new AbortController();
+    setLoadingTracks(true);
+    setTracksError('');
+
+    getPlaylist(playlist.slug, { signal: controller.signal })
+      .then((data) => {
+        if (cancelled) return;
+        setTracks(Array.isArray(data?.tracks) ? data.tracks : []);
+      })
+      .catch((err) => {
+        if (!cancelled && err.name !== 'AbortError') {
+          setTracksError(err.message || 'Could not load tracks for selection.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingTracks(false);
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [playlist.slug, preloadedTracks, reloadNonce]);
+
+  useEffect(() => {
+    const onKeyDown = (event) => {
       if (event.key === 'Escape' && !submitting) {
         onClose();
       }
-    }
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.body.style.overflow = previousOverflow;
-      window.removeEventListener('keydown', handleKeyDown);
     };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose, submitting]);
+
+  const analysis = useMemo(
+    () => analyzeTracksForImport(tracks, 'spotify', excludedPositions, skipDuplicates),
+    [tracks, excludedPositions, skipDuplicates]
+  );
+
+  function handleTogglePosition(position) {
+    setExcludedPositions((prev) => {
+      const next = new Set(prev);
+      if (next.has(position)) {
+        next.delete(position);
+      } else {
+        next.add(position);
+      }
+      return next;
+    });
+    if (error) setError('');
+  }
+
+  function handleSelectAll() {
+    setExcludedPositions(new Set());
+    if (error) setError('');
+  }
+
+  function handleClearAll() {
+    setExcludedPositions(new Set(analysis.matchedPositions));
+    if (error) setError('');
+  }
 
   async function handleSubmit(event) {
     event.preventDefault();
-    const cleanTitle = title.trim();
+    const trimmedTitle = title.trim();
 
-    if (!cleanTitle) {
-      setError('Enter a name for the new Spotify playlist.');
+    if (!trimmedTitle) {
+      setError('Enter a name for your Spotify playlist.');
+      return;
+    }
+
+    if (loadingTracks || tracksError) {
+      setError('Wait for the playlist tracks to finish loading.');
+      return;
+    }
+
+    if (analysis.counts.included === 0) {
+      setError('Select at least 1 matched song to import.');
       return;
     }
 
@@ -57,21 +118,24 @@ export function SpotifyImportModal({ playlist, matchedCount, skippedCount, onClo
     try {
       const data = await startSpotifyImport({
         slug: playlist.slug,
-        title: cleanTitle,
+        title: trimmedTitle,
         isPublic,
+        skipDuplicates,
+        selectedPositions: analysis.checkedMatchedPositions,
       });
 
-      if (!isValidSpotifyAuthUrl(data?.auth_url)) {
-        setError('Server returned an unexpected Spotify authorization link.');
-        setSubmitting(false);
-        return;
+      // Confirm this key matches your ImportController::startSpotify() response
+      const rawRedirect = data?.auth_url || data?.authorization_url || data?.redirect_url || data?.url;
+      const safeRedirect = validateOAuthRedirectUrl(rawRedirect, 'spotify');
+
+      if (!safeRedirect) {
+        throw new Error('Received an invalid Spotify authorization link.');
       }
 
-      // Keep submitting true while the browser navigates away to Spotify
-      window.location.assign(data.auth_url);
+      window.location.assign(safeRedirect);
     } catch (err) {
       if (err instanceof ApiError && err.status === 429 && err.retryAfter) {
-        setError(`Too many import attempts. Please wait ${err.retryAfter}s before trying again.`);
+        setError(`Too many requests. Please wait ${err.retryAfter}s before trying again.`);
       } else {
         setError(err.message || 'Could not start the Spotify import.');
       }
@@ -79,61 +143,72 @@ export function SpotifyImportModal({ playlist, matchedCount, skippedCount, onClo
     }
   }
 
+  const displayMatched = loadingTracks ? matchedCount : analysis.counts.matched;
+  const displayUnmatched = loadingTracks ? skippedCount : analysis.counts.unmatched;
+
   return (
     <div
       className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="spotify-import-title"
+      role="presentation"
       onClick={(e) => {
         if (e.target === e.currentTarget && !submitting) onClose();
       }}
     >
-      <div className="modal-card">
+      <div
+        className="modal-card modal-card-wide"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="spotify-modal-title"
+      >
         <div className="modal-header">
           <div className="modal-title-row">
-            <span className="modal-spotify-icon">
-              <SpotifyIcon size={20} />
+            <span className="modal-spotify-icon" aria-hidden="true">
+              <SpotifyIcon size={22} />
             </span>
-            <h2 id="spotify-import-title">Import to Spotify</h2>
+            <h2 id="spotify-modal-title">Import to Spotify</h2>
           </div>
           <button
             type="button"
             className="modal-close"
-            onClick={onClose}
-            disabled={submitting}
             aria-label="Close modal"
+            disabled={submitting}
+            onClick={onClose}
           >
-            ×
+            &times;
           </button>
         </div>
 
         <p className="import-stats">
-          <strong>{matchedCount}</strong> {matchedCount === 1 ? 'track' : 'tracks'} ready to add
-          {skippedCount > 0 && (
-            <>
-              {' '}• <strong>{skippedCount}</strong> unmatched will be skipped
-            </>
-          )}
+          <strong>{loadingTracks ? displayMatched : analysis.counts.included}</strong>{' '}
+          {(!loadingTracks && analysis.counts.included === 1) || (loadingTracks && displayMatched === 1)
+            ? 'song'
+            : 'songs'}{' '}
+          ready to import
+          {displayUnmatched > 0 ? ` • ${displayUnmatched} unmatched` : ''}
+          {!loadingTracks && analysis.counts.duplicateSkipped > 0
+            ? ` • ${analysis.counts.duplicateSkipped} duplicate${analysis.counts.duplicateSkipped === 1 ? '' : 's'} skipped`
+            : ''}
         </p>
 
         <form className="modal-form" onSubmit={handleSubmit} noValidate>
           <div className="field-group">
             <div className="field-label-row">
               <label htmlFor="spotify-playlist-title">Playlist name</label>
-              <span className="char-count">{title.length}/100</span>
+              <span className="char-count">
+                {title.length}/{MAX_TITLE_LENGTH}
+              </span>
             </div>
             <input
               id="spotify-playlist-title"
               type="text"
-              maxLength={100}
+              maxLength={MAX_TITLE_LENGTH}
               value={title}
-              autoFocus
               disabled={submitting}
               onChange={(e) => {
                 setTitle(e.target.value);
                 if (error) setError('');
               }}
+              required
             />
           </div>
 
@@ -143,34 +218,51 @@ export function SpotifyImportModal({ playlist, matchedCount, skippedCount, onClo
               <label className={`visibility-option ${!isPublic ? 'is-selected' : ''}`}>
                 <input
                   type="radio"
-                  name="visibility"
+                  name="spotify-visibility"
                   checked={!isPublic}
                   onChange={() => setIsPublic(false)}
                 />
                 <div>
                   <strong>Private</strong>
-                  <span>Only visible to you </span>
+                  <span>Only visible to you</span>
                 </div>
               </label>
 
               <label className={`visibility-option ${isPublic ? 'is-selected' : ''}`}>
                 <input
                   type="radio"
-                  name="visibility"
+                  name="spotify-visibility"
                   checked={isPublic}
                   onChange={() => setIsPublic(true)}
                 />
                 <div>
                   <strong>Public</strong>
-                  <span>Shows on your Spotify profile</span>
+                  <span>Visible on your profile</span>
                 </div>
               </label>
             </div>
           </fieldset>
 
+          <ImportTrackPicker
+            platform="spotify"
+            analysis={analysis}
+            loading={loadingTracks}
+            error={tracksError}
+            onRetry={() => setReloadNonce((n) => n + 1)}
+            skipDuplicates={skipDuplicates}
+            onToggleSkipDuplicates={(val) => {
+              setSkipDuplicates(val);
+              if (error) setError('');
+            }}
+            onTogglePosition={handleTogglePosition}
+            onSelectAll={handleSelectAll}
+            onClearAll={handleClearAll}
+            disabled={submitting}
+          />
+
           <p className="stateless-note">
-            Orpheus uses temporary permission just to create this playlist and does not store your
-            Spotify login or tokens.
+            You&apos;ll approve access directly on Spotify for this single import. Orpheus does not
+            store your Spotify login or tokens.
           </p>
 
           {error && (
@@ -180,16 +272,22 @@ export function SpotifyImportModal({ playlist, matchedCount, skippedCount, onClo
           )}
 
           <div className="modal-actions">
-            <button type="button" className="ghost-btn" onClick={onClose} disabled={submitting}>
+            <button type="button" className="ghost-btn" disabled={submitting} onClick={onClose}>
               Cancel
             </button>
             <button
               type="submit"
               className="spotify-import-btn"
-              disabled={submitting || matchedCount === 0}
+              disabled={submitting || loadingTracks || Boolean(tracksError) || analysis.counts.included === 0}
             >
               <SpotifyIcon size={15} />
-              <span>{submitting ? 'Redirecting to Spotify…' : 'Continue to Spotify'}</span>
+              <span>
+                {submitting
+                  ? 'Redirecting…'
+                  : loadingTracks
+                    ? 'Loading…'
+                    : `Import ${analysis.counts.included} ${analysis.counts.included === 1 ? 'song' : 'songs'}`}
+              </span>
             </button>
           </div>
         </form>

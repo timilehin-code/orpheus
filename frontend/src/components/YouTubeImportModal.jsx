@@ -1,55 +1,114 @@
-import { useEffect, useState } from 'react';
-import { ApiError, startYouTubeImport } from '../api/playlists';
+import { useEffect, useMemo, useState } from 'react';
+import { ApiError, getPlaylist, startYouTubeImport } from '../api/playlists';
+import { analyzeTracksForImport, validateOAuthRedirectUrl } from '../utils/importTracks';
+import { ImportTrackPicker } from './ImportTrackPicker';
 import { YouTubeMusicIcon } from './PlatformIcons';
 
-function isValidGoogleAuthUrl(rawUrl) {
-  if (typeof rawUrl !== 'string' || rawUrl.trim() === '') {
-    return false;
-  }
+const MAX_TITLE_LENGTH = 150;
 
-  try {
-    const parsed = new URL(rawUrl);
-    return (
-      parsed.protocol === 'https:' &&
-      parsed.hostname === 'accounts.google.com' &&
-      parsed.pathname === '/o/oauth2/v2/auth'
-    );
-  } catch {
-    return false;
-  }
-}
+export function YouTubeImportModal({ playlist, matchedCount = 0, skippedCount = 0, onClose }) {
+  const preloadedTracks = Array.isArray(playlist?.tracks) ? playlist.tracks : null;
 
-export function YouTubeImportModal({ playlist, matchedCount, skippedCount, onClose }) {
-  const [title, setTitle] = useState(() =>
-    (playlist.title || 'Orpheus Playlist').replace(/[<>]/g, '').slice(0, 150)
-  );
+  const [tracks, setTracks] = useState(() => preloadedTracks ?? []);
+  const [loadingTracks, setLoadingTracks] = useState(() => preloadedTracks === null);
+  const [tracksError, setTracksError] = useState('');
+  const [reloadNonce, setReloadNonce] = useState(0);
+
+  const [title, setTitle] = useState(() => (playlist?.title || 'Imported Playlist').slice(0, MAX_TITLE_LENGTH));
   const [isPublic, setIsPublic] = useState(false);
+  const [skipDuplicates, setSkipDuplicates] = useState(true);
+  const [excludedPositions, setExcludedPositions] = useState(() => new Set());
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
+  // Load full tracklist when opened from a home page card (summary only)
   useEffect(() => {
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
+    if (preloadedTracks !== null) {
+      setTracks(preloadedTracks);
+      setLoadingTracks(false);
+      setTracksError('');
+      return undefined;
+    }
 
-    function handleKeyDown(event) {
+    let cancelled = false;
+    const controller = new AbortController();
+    setLoadingTracks(true);
+    setTracksError('');
+
+    getPlaylist(playlist.slug, { signal: controller.signal })
+      .then((data) => {
+        if (cancelled) return;
+        setTracks(Array.isArray(data?.tracks) ? data.tracks : []);
+      })
+      .catch((err) => {
+        if (!cancelled && err.name !== 'AbortError') {
+          setTracksError(err.message || 'Could not load tracks for selection.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingTracks(false);
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [playlist.slug, preloadedTracks, reloadNonce]);
+
+  useEffect(() => {
+    const onKeyDown = (event) => {
       if (event.key === 'Escape' && !submitting) {
         onClose();
       }
-    }
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.body.style.overflow = previousOverflow;
-      window.removeEventListener('keydown', handleKeyDown);
     };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose, submitting]);
+
+  const analysis = useMemo(
+    () => analyzeTracksForImport(tracks, 'youtube_music', excludedPositions, skipDuplicates),
+    [tracks, excludedPositions, skipDuplicates]
+  );
+
+  function handleTogglePosition(position) {
+    setExcludedPositions((prev) => {
+      const next = new Set(prev);
+      if (next.has(position)) {
+        next.delete(position);
+      } else {
+        next.add(position);
+      }
+      return next;
+    });
+    if (error) setError('');
+  }
+
+  function handleSelectAll() {
+    setExcludedPositions(new Set());
+    if (error) setError('');
+  }
+
+  function handleClearAll() {
+    setExcludedPositions(new Set(analysis.matchedPositions));
+    if (error) setError('');
+  }
 
   async function handleSubmit(event) {
     event.preventDefault();
-    const cleanTitle = title.replace(/[<>]/g, '').trim();
+    const trimmedTitle = title.trim();
 
-    if (!cleanTitle) {
-      setError('Enter a playlist name (angle brackets are not allowed on YouTube).');
+    if (!trimmedTitle) {
+      setError('Enter a name for your YouTube Music playlist.');
+      return;
+    }
+
+    if (loadingTracks || tracksError) {
+      setError('Wait for the playlist tracks to finish loading.');
+      return;
+    }
+
+    if (analysis.counts.included === 0) {
+      setError('Select at least 1 matched song to import.');
       return;
     }
 
@@ -59,21 +118,24 @@ export function YouTubeImportModal({ playlist, matchedCount, skippedCount, onClo
     try {
       const data = await startYouTubeImport({
         slug: playlist.slug,
-        title: cleanTitle,
+        title: trimmedTitle,
         isPublic,
+        skipDuplicates,
+        selectedPositions: analysis.checkedMatchedPositions,
       });
 
-      if (!isValidGoogleAuthUrl(data?.auth_url)) {
-        setError('Server returned an unexpected Google authorization link.');
-        setSubmitting(false);
-        return;
+      // Confirm this key matches your ImportController::startYouTube() response
+      const rawRedirect = data?.auth_url || data?.authorization_url || data?.redirect_url || data?.url;
+      const safeRedirect = validateOAuthRedirectUrl(rawRedirect, 'youtube_music');
+
+      if (!safeRedirect) {
+        throw new Error('Received an invalid Google authorization link.');
       }
 
-      // Keep submitting true while the browser navigates away to Google
-      window.location.assign(data.auth_url);
+      window.location.assign(safeRedirect);
     } catch (err) {
       if (err instanceof ApiError && err.status === 429 && err.retryAfter) {
-        setError(`Too many import attempts. Please wait ${err.retryAfter}s before trying again.`);
+        setError(`Too many requests. Please wait ${err.retryAfter}s before trying again.`);
       } else {
         setError(err.message || 'Could not start the YouTube import.');
       }
@@ -81,67 +143,73 @@ export function YouTubeImportModal({ playlist, matchedCount, skippedCount, onClo
     }
   }
 
+  const displayMatched = loadingTracks ? matchedCount : analysis.counts.matched;
+  const displayUnmatched = loadingTracks ? skippedCount : analysis.counts.unmatched;
+
   return (
     <div
       className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="youtube-import-title"
+      role="presentation"
       onClick={(e) => {
         if (e.target === e.currentTarget && !submitting) onClose();
       }}
     >
-      <div className="modal-card">
+      <div
+        className="modal-card modal-card-wide"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="youtube-modal-title"
+      >
         <div className="modal-header">
           <div className="modal-title-row">
-            <span className="modal-youtube-icon">
-              <YouTubeMusicIcon size={20} />
+            <span className="modal-youtube-icon" aria-hidden="true">
+              <YouTubeMusicIcon size={22} />
             </span>
-            <h2 id="youtube-import-title">Import to YouTube</h2>
+            <h2 id="youtube-modal-title">Import to YouTube Music</h2>
           </div>
           <button
             type="button"
             className="modal-close"
-            onClick={onClose}
-            disabled={submitting}
             aria-label="Close modal"
+            disabled={submitting}
+            onClick={onClose}
           >
-            ×
+            &times;
           </button>
         </div>
 
         <p className="import-stats">
-          <strong>{matchedCount}</strong> {matchedCount === 1 ? 'track' : 'tracks'} matched
-          {skippedCount > 0 && (
-            <>
-              {' '}• <strong>{skippedCount}</strong> unmatched will be skipped
-            </>
-          )}
-          {matchedCount > 50 && (
-            <>
-              {' '}• capped at your server&apos;s per-import limit (50 by default)
-            </>
-          )}
+          <strong>{loadingTracks ? displayMatched : analysis.counts.included}</strong>{' '}
+          {(!loadingTracks && analysis.counts.included === 1) || (loadingTracks && displayMatched === 1)
+            ? 'song'
+            : 'songs'}{' '}
+          ready to import
+          {displayUnmatched > 0 ? ` • ${displayUnmatched} unmatched` : ''}
+          {!loadingTracks && analysis.counts.duplicateSkipped > 0
+            ? ` • ${analysis.counts.duplicateSkipped} duplicate${analysis.counts.duplicateSkipped === 1 ? '' : 's'} skipped`
+            : ''}
         </p>
 
         <form className="modal-form" onSubmit={handleSubmit} noValidate>
           <div className="field-group">
             <div className="field-label-row">
               <label htmlFor="youtube-playlist-title">Playlist name</label>
-              <span className="char-count">{title.length}/150</span>
+              <span className="char-count">
+                {title.length}/{MAX_TITLE_LENGTH}
+              </span>
             </div>
             <input
               id="youtube-playlist-title"
-              className="youtube-input"
               type="text"
-              maxLength={150}
+              className="youtube-input"
+              maxLength={MAX_TITLE_LENGTH}
               value={title}
-              autoFocus
               disabled={submitting}
               onChange={(e) => {
                 setTitle(e.target.value);
                 if (error) setError('');
               }}
+              required
             />
           </div>
 
@@ -170,16 +238,32 @@ export function YouTubeImportModal({ playlist, matchedCount, skippedCount, onClo
                 />
                 <div>
                   <strong>Public</strong>
-                  <span>Shows on YouTube and YT Music</span>
+                  <span>Visible on your channel</span>
                 </div>
               </label>
             </div>
           </fieldset>
 
+          <ImportTrackPicker
+            platform="youtube_music"
+            analysis={analysis}
+            loading={loadingTracks}
+            error={tracksError}
+            onRetry={() => setReloadNonce((n) => n + 1)}
+            skipDuplicates={skipDuplicates}
+            onToggleSkipDuplicates={(val) => {
+              setSkipDuplicates(val);
+              if (error) setError('');
+            }}
+            onTogglePosition={handleTogglePosition}
+            onSelectAll={handleSelectAll}
+            onClearAll={handleClearAll}
+            disabled={submitting}
+          />
+
           <p className="stateless-note">
-            Orpheus uses temporary permission just to create this playlist and does not store your
-            Google login or tokens. Playlists appear in both YouTube and YouTube Music, and adding
-            tracks sequentially can take up to ~45 seconds after approval.
+            You&apos;ll approve access directly on Google for this single import. Orpheus does not
+            store your Google login or tokens.
           </p>
 
           {error && (
@@ -189,16 +273,22 @@ export function YouTubeImportModal({ playlist, matchedCount, skippedCount, onClo
           )}
 
           <div className="modal-actions">
-            <button type="button" className="ghost-btn" onClick={onClose} disabled={submitting}>
+            <button type="button" className="ghost-btn" disabled={submitting} onClick={onClose}>
               Cancel
             </button>
             <button
               type="submit"
               className="youtube-import-btn"
-              disabled={submitting || matchedCount === 0}
+              disabled={submitting || loadingTracks || Boolean(tracksError) || analysis.counts.included === 0}
             >
               <YouTubeMusicIcon size={15} />
-              <span>{submitting ? 'Redirecting to Google…' : 'Continue to Google'}</span>
+              <span>
+                {submitting
+                  ? 'Redirecting…'
+                  : loadingTracks
+                    ? 'Loading…'
+                    : `Import ${analysis.counts.included} ${analysis.counts.included === 1 ? 'song' : 'songs'}`}
+              </span>
             </button>
           </div>
         </form>
