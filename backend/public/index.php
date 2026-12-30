@@ -82,6 +82,11 @@ if (!$isOAuthCallback) {
     }
 }
 
+if ($method === 'GET' && ($path === '/' || preg_match('#/api/health/?$#', $path))) {
+    echo json_encode(['status' => 'ok', 'service' => 'orpheus-api'], JSON_UNESCAPED_SLASHES);
+    exit;
+}
+
 $pdo = getDatabaseConnection();
 $playlistRepo = new PlaylistRepository($pdo);
 $genreRepo = new GenreRepository($pdo);
