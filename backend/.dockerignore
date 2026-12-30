@@ -1,0 +1,11 @@
+.env
+.env.*
+*.log
+workers/*.log
+vendor/
+database/
+test_api.ps1
+.htaccess
+.gitignore
+Dockerfile
+.dockerignore
