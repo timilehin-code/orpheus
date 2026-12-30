@@ -179,23 +179,79 @@ class AppleMusicExtractor implements PlaylistExtractorInterface
 
     private function fetchHtml(string $url): string
     {
-        $ch = curl_init($url);
-        curl_setopt_array($ch, [
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_FOLLOWLOCATION => true,
-            CURLOPT_TIMEOUT        => 15,
-            CURLOPT_HTTPHEADER     => ['Accept-Language: en-US,en;q=0.9'],
-            CURLOPT_USERAGENT      => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        ]);
+        $retryableErrno = [
+            CURLE_OPERATION_TIMEDOUT, // 28
+            CURLE_PARTIAL_FILE,       // 18
+            CURLE_GOT_NOTHING,        // 52
+            CURLE_RECV_ERROR,         // 56
+        ];
 
-        $response = curl_exec($ch);
-        $status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
+        $maxAttempts = 2;
+        $lastError = 'Apple Music request failed.';
 
-        if ($response === false || $status !== 200) {
-            throw new RuntimeException("Apple Music request failed with HTTP {$status}.");
+        for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
+            $ch = curl_init($url);
+            if ($ch === false) {
+                throw new \RuntimeException('Failed to initialize cURL for Apple Music.');
+            }
+
+            curl_setopt_array($ch, [
+                CURLOPT_RETURNTRANSFER   => true,
+                CURLOPT_FOLLOWLOCATION   => true,
+                CURLOPT_MAXREDIRS        => 5,
+                CURLOPT_PROTOCOLS        => CURLPROTO_HTTPS,
+                CURLOPT_REDIR_PROTOCOLS  => CURLPROTO_HTTPS,
+                CURLOPT_ENCODING         => '',              // Request gzip/deflate and auto-decode
+                CURLOPT_CONNECTTIMEOUT   => 10,
+                CURLOPT_TIMEOUT          => 45,
+                CURLOPT_LOW_SPEED_LIMIT  => 1024,            // Abort if slower than 1 KB/s...
+                CURLOPT_LOW_SPEED_TIME   => 15,              // ...for 15 consecutive seconds
+                CURLOPT_USERAGENT        => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                CURLOPT_HTTPHEADER       => [
+                    'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                    'Accept-Language: en-US,en;q=0.9',
+                ],
+                // Uncomment only if step 1 shows HTTP/2 stalling while --http1.1 finishes cleanly:
+                // CURLOPT_HTTP_VERSION  => CURL_HTTP_VERSION_1_1,
+            ]);
+
+            $body = curl_exec($ch);
+            $errno = curl_errno($ch);
+            $error = curl_error($ch);
+            $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $totalTime = (float) curl_getinfo($ch, CURLINFO_TOTAL_TIME);
+            $bytes = (int) curl_getinfo($ch, CURLINFO_SIZE_DOWNLOAD);
+            curl_close($ch);
+
+            if ($body === false || $errno !== 0) {
+                $lastError = sprintf(
+                    'Apple Music cURL error #%d (%s) after %.2fs (HTTP %d, %d bytes).',
+                    $errno,
+                    $error !== '' ? $error : 'unknown error',
+                    $totalTime,
+                    $httpCode,
+                    $bytes
+                );
+
+                if ($attempt < $maxAttempts && in_array($errno, $retryableErrno, true)) {
+                    usleep(500_000); // 0.5s backoff before retry
+                    continue;
+                }
+
+                throw new \RuntimeException($lastError);
+            }
+
+            if ($httpCode < 200 || $httpCode >= 300) {
+                throw new \RuntimeException("Apple Music request returned HTTP {$httpCode}.");
+            }
+
+            if (trim($body) === '') {
+                throw new \RuntimeException("Apple Music returned an empty response body (HTTP {$httpCode}).");
+            }
+
+            return $body;
         }
 
-        return (string) $response;
+        throw new \RuntimeException($lastError);
     }
 }
