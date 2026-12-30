@@ -283,6 +283,7 @@ class PlaylistController
         $tracks = [];
         if ($playlist['status'] === 'completed') {
             foreach ($this->playlists->getTracksForPlaylist($playlistId) as $track) {
+                $track['position'] = (int) $track['position'];
                 $track['id'] = (int) $track['id'];
                 $track['duration_ms'] = $track['duration_ms'] !== null ? (int) $track['duration_ms'] : null;
                 $track['cover_url'] = $this->safeCoverUrl($track['cover_url'] ?? null);

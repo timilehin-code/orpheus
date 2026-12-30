@@ -9,6 +9,7 @@ use App\Repositories\PlaylistRepository;
 use App\Repositories\RateLimitRepository;
 use App\Services\SpotifyImporter;
 use App\Services\SpotifyOAuthClient;
+use App\Services\TrackSelectionFilter;
 use App\Services\YouTubeImporter;
 use App\Services\YouTubeOAuthClient;
 use Throwable;
@@ -32,26 +33,36 @@ class ImportController
         }
 
         $input = $this->readJsonBody();
+        if ($input === null) {
+            return;
+        }
+
         $resolved = $this->resolveCompletedPlaylist(trim((string) ($input['slug'] ?? '')));
         if ($resolved === null) {
             return;
         }
 
-        ['slug' => $slug, 'playlist' => $playlist, 'tracks' => $tracks] = $resolved;
-        $matchedCount = 0;
-        $skippedCount = 0;
-
-        foreach ($tracks as $track) {
-            $spotifyId = (string) ($track['spotify_id'] ?? '');
-            if ($spotifyId !== '' && preg_match('/^[a-zA-Z0-9]+$/', $spotifyId)) {
-                $matchedCount++;
-            } else {
-                $skippedCount++;
-            }
+        $options = $this->readImportOptions($input);
+        if ($options === null) {
+            return;
         }
 
-        if ($matchedCount === 0) {
-            $this->json(['error' => 'No tracks in this playlist have a Spotify match to import.'], 422);
+        ['slug' => $slug, 'playlist' => $playlist, 'tracks' => $tracks] = $resolved;
+        ['skip_duplicates' => $skipDuplicates, 'selected_positions' => $selectedPositions] = $options;
+
+        $filtered = TrackSelectionFilter::filterForImport(
+            $tracks,
+            'spotify',
+            $selectedPositions,
+            $skipDuplicates
+        );
+
+        $readyCount = count($filtered['tracks']);
+        if ($readyCount === 0) {
+            $error = ($selectedPositions !== null)
+                ? 'Select at least 1 matched song to import.'
+                : 'No tracks in this playlist have a Spotify match to import.';
+            $this->json(['error' => $error], 422);
             return;
         }
 
@@ -66,19 +77,25 @@ class ImportController
                 'spotify',
                 $playlistTitle,
                 $isPublic,
-                600
+                600,
+                $skipDuplicates,
+                $selectedPositions
             );
             $authUrl = $this->spotifyOauth->buildAuthorizationUrl($state, $isPublic);
-        } catch (Throwable) {
+        } catch (Throwable $e) {
+            error_log('[Orpheus] startSpotify failed: ' . $e->getMessage());
             $this->json(['error' => 'Spotify import is not configured on the server right now.'], 500);
             return;
         }
 
         $this->json([
-            'auth_url'      => $authUrl,
-            'matched_count' => $matchedCount,
-            'skipped_count' => $skippedCount,
-            'is_public'     => $isPublic,
+            'auth_url'           => $authUrl,
+            'matched_count'      => $readyCount,
+            'skipped_count'      => $filtered['skipped_unmatched'],
+            'skipped_duplicates' => $filtered['skipped_duplicates'],
+            'skipped_unchecked'  => $filtered['skipped_unchecked'],
+            'skip_duplicates'    => $skipDuplicates,
+            'is_public'          => $isPublic,
         ]);
     }
 
@@ -147,13 +164,40 @@ class ImportController
         $accessToken = null;
 
         try {
-            $tracks = $this->playlists->getTracksForPlaylist($claim['playlist_id']);
+            $storedPositions = $this->decodeStoredPositions($claim['selected_positions_json'] ?? null);
+            if (!$storedPositions['valid']) {
+                $this->finishAndRedirect($stateId, 'failed', $slug, [
+                    'import_status'   => 'error',
+                    'import_platform' => 'spotify',
+                    'import_message'  => 'Stored track selection was invalid. Please start the import again.',
+                ]);
+                return;
+            }
+
+            $skipDuplicates = isset($claim['skip_duplicates']) ? (bool) $claim['skip_duplicates'] : true;
+            $allTracks = $this->playlists->getTracksForPlaylist($claim['playlist_id']);
+            $filtered = TrackSelectionFilter::filterForImport(
+                $allTracks,
+                'spotify',
+                $storedPositions['positions'],
+                $skipDuplicates
+            );
+
+            if (empty($filtered['tracks'])) {
+                $this->finishAndRedirect($stateId, 'failed', $slug, [
+                    'import_status'   => 'error',
+                    'import_platform' => 'spotify',
+                    'import_message'  => 'No selected Spotify tracks are available to import.',
+                ]);
+                return;
+            }
+
             $token = $this->spotifyOauth->exchangeCode($code);
             $accessToken = $token['access_token'];
             unset($token);
 
             $result = $this->spotifyImporter->import(
-                $tracks,
+                $filtered['tracks'],
                 $claim['playlist_title'],
                 $claim['is_public'],
                 $accessToken
@@ -161,12 +205,15 @@ class ImportController
 
             $safePlaylistUrl = $this->sanitizeSpotifyPlaylistUrl((string) ($result['playlist_url'] ?? ''));
             $hasTrackFailures = (int) $result['failed_count'] > 0;
+            $totalSkipped = (int) $result['skipped_count']
+                + $filtered['skipped_unmatched']
+                + $filtered['skipped_duplicates'];
 
             $params = [
                 'import_status'   => $hasTrackFailures ? 'partial' : 'success',
                 'import_platform' => 'spotify',
                 'import_added'    => (int) $result['added_count'],
-                'import_skipped'  => (int) $result['skipped_count'],
+                'import_skipped'  => $totalSkipped,
                 'import_failed'   => (int) $result['failed_count'],
             ];
 
@@ -204,32 +251,42 @@ class ImportController
         }
 
         $input = $this->readJsonBody();
+        if ($input === null) {
+            return;
+        }
+
         $resolved = $this->resolveCompletedPlaylist(trim((string) ($input['slug'] ?? '')));
         if ($resolved === null) {
             return;
         }
 
-        ['slug' => $slug, 'playlist' => $playlist, 'tracks' => $tracks] = $resolved;
-        $matchedCount = 0;
-        $skippedCount = 0;
-
-        foreach ($tracks as $track) {
-            $videoId = (string) ($track['youtube_music_id'] ?? '');
-            if ($videoId !== '' && preg_match('/^[a-zA-Z0-9_-]+$/', $videoId)) {
-                $matchedCount++;
-            } else {
-                $skippedCount++;
-            }
+        $options = $this->readImportOptions($input);
+        if ($options === null) {
+            return;
         }
 
-        if ($matchedCount === 0) {
-            $this->json(['error' => 'No tracks in this playlist have a YouTube match to import.'], 422);
+        ['slug' => $slug, 'playlist' => $playlist, 'tracks' => $tracks] = $resolved;
+        ['skip_duplicates' => $skipDuplicates, 'selected_positions' => $selectedPositions] = $options;
+
+        $filtered = TrackSelectionFilter::filterForImport(
+            $tracks,
+            'youtube_music',
+            $selectedPositions,
+            $skipDuplicates
+        );
+
+        $readyCount = count($filtered['tracks']);
+        if ($readyCount === 0) {
+            $error = ($selectedPositions !== null)
+                ? 'Select at least 1 matched song to import.'
+                : 'No tracks in this playlist have a YouTube match to import.';
+            $this->json(['error' => $error], 422);
             return;
         }
 
         $maxTracks = $this->resolveYouTubeMaxTracks();
-        $willImportCount = min($matchedCount, $maxTracks);
-        $cappedCount = $matchedCount - $willImportCount;
+        $willImportCount = min($readyCount, $maxTracks);
+        $cappedCount = $readyCount - $willImportCount;
 
         $playlistTitle = $this->resolvePlaylistTitle($input, $playlist, 150, true);
         $isPublic = ($input['is_public'] ?? false) === true;
@@ -241,22 +298,28 @@ class ImportController
                 'youtube_music',
                 $playlistTitle,
                 $isPublic,
-                600
+                600,
+                $skipDuplicates,
+                $selectedPositions
             );
             $authUrl = $this->youtubeOauth->buildAuthorizationUrl($state);
-        } catch (Throwable) {
+        } catch (Throwable $e) {
+            error_log('[Orpheus] startYouTube failed: ' . $e->getMessage());
             $this->json(['error' => 'YouTube import is not configured on the server right now.'], 500);
             return;
         }
 
         $this->json([
-            'auth_url'          => $authUrl,
-            'matched_count'     => $matchedCount,
-            'will_import_count' => $willImportCount,
-            'capped_count'      => $cappedCount,
-            'skipped_count'     => $skippedCount,
-            'max_tracks'        => $maxTracks,
-            'is_public'         => $isPublic,
+            'auth_url'           => $authUrl,
+            'matched_count'      => $readyCount,
+            'will_import_count'  => $willImportCount,
+            'capped_count'       => $cappedCount,
+            'skipped_count'      => $filtered['skipped_unmatched'],
+            'skipped_duplicates' => $filtered['skipped_duplicates'],
+            'skipped_unchecked'  => $filtered['skipped_unchecked'],
+            'skip_duplicates'    => $skipDuplicates,
+            'max_tracks'         => $maxTracks,
+            'is_public'          => $isPublic,
         ]);
     }
 
@@ -334,13 +397,40 @@ class ImportController
         }
 
         try {
-            $tracks = $this->playlists->getTracksForPlaylist($claim['playlist_id']);
+            $storedPositions = $this->decodeStoredPositions($claim['selected_positions_json'] ?? null);
+            if (!$storedPositions['valid']) {
+                $this->finishAndRedirect($stateId, 'failed', $slug, [
+                    'import_status'   => 'error',
+                    'import_platform' => 'youtube_music',
+                    'import_message'  => 'Stored track selection was invalid. Please start the import again.',
+                ]);
+                return;
+            }
+
+            $skipDuplicates = isset($claim['skip_duplicates']) ? (bool) $claim['skip_duplicates'] : true;
+            $allTracks = $this->playlists->getTracksForPlaylist($claim['playlist_id']);
+            $filtered = TrackSelectionFilter::filterForImport(
+                $allTracks,
+                'youtube_music',
+                $storedPositions['positions'],
+                $skipDuplicates
+            );
+
+            if (empty($filtered['tracks'])) {
+                $this->finishAndRedirect($stateId, 'failed', $slug, [
+                    'import_status'   => 'error',
+                    'import_platform' => 'youtube_music',
+                    'import_message'  => 'No selected YouTube tracks are available to import.',
+                ]);
+                return;
+            }
+
             $token = $this->youtubeOauth->exchangeCode($code);
             $accessToken = $token['access_token'];
             unset($token);
 
             $result = $this->youtubeImporter->import(
-                $tracks,
+                $filtered['tracks'],
                 $claim['playlist_title'],
                 $claim['is_public'],
                 $accessToken,
@@ -350,7 +440,9 @@ class ImportController
             );
 
             $added = (int) $result['added_count'];
-            $skipped = (int) $result['skipped_count'];
+            $skipped = (int) $result['skipped_count']
+                + $filtered['skipped_unmatched']
+                + $filtered['skipped_duplicates'];
             $failed = (int) $result['failed_count'];
             $remaining = (int) $result['remaining_count'];
             $capped = (int) $result['capped_count'];
@@ -415,6 +507,48 @@ class ImportController
         }
     }
 
+    private function readImportOptions(array $input): ?array
+    {
+        $skipDuplicates = true;
+        if (array_key_exists('skip_duplicates', $input)) {
+            if (!is_bool($input['skip_duplicates'])) {
+                $this->json(['error' => 'skip_duplicates must be a boolean.'], 422);
+                return null;
+            }
+            $skipDuplicates = $input['skip_duplicates'];
+        }
+
+        $selection = TrackSelectionFilter::validateSelectedPositions($input['selected_positions'] ?? null);
+        if ($selection['error'] !== null) {
+            $this->json(['error' => $selection['error']], 422);
+            return null;
+        }
+
+        return [
+            'skip_duplicates'    => $skipDuplicates,
+            'selected_positions' => $selection['positions'],
+        ];
+    }
+
+    private function decodeStoredPositions(?string $rawJson): array
+    {
+        if ($rawJson === null) {
+            return ['positions' => null, 'valid' => true];
+        }
+
+        $decoded = json_decode($rawJson, true);
+        if (json_last_error() !== JSON_ERROR_NONE || !is_array($decoded)) {
+            return ['positions' => null, 'valid' => false];
+        }
+
+        $check = TrackSelectionFilter::validateSelectedPositions($decoded);
+        if ($check['error'] !== null) {
+            return ['positions' => null, 'valid' => false];
+        }
+
+        return ['positions' => $check['positions'], 'valid' => true];
+    }
+
     private function finishAndRedirect(
         int $stateId,
         string $stateStatus,
@@ -432,8 +566,8 @@ class ImportController
 
     private function checkRateLimit(string $bucket): bool
     {
-        $maxRequests = (int) ($_ENV['IMPORT_RATE_LIMIT_MAX'] ?? $_ENV['RATE_LIMIT_MAX'] ?? 10);
-        $windowSeconds = (int) ($_ENV['RATE_LIMIT_WINDOW'] ?? 600);
+        $maxRequests = max(1, (int) ($_ENV['IMPORT_RATE_LIMIT_MAX'] ?? $_ENV['RATE_LIMIT_MAX'] ?? 10));
+        $windowSeconds = max(1, (int) ($_ENV['RATE_LIMIT_WINDOW'] ?? 600));
         $limit = $this->rateLimits->consume(
             $this->resolveClientIp(),
             $bucket,
@@ -453,10 +587,16 @@ class ImportController
         return true;
     }
 
-    private function readJsonBody(): array
+    private function readJsonBody(): ?array
     {
-        $input = json_decode((string) file_get_contents('php://input'), true);
-        return is_array($input) ? $input : [];
+        $rawBody = (string) file_get_contents('php://input');
+        $input = json_decode($rawBody, true);
+        if (json_last_error() !== JSON_ERROR_NONE || !is_array($input)) {
+            $this->json(['error' => 'Invalid JSON request body.'], 400);
+            return null;
+        }
+
+        return $input;
     }
 
     private function resolveCompletedPlaylist(string $slug): ?array
@@ -535,6 +675,8 @@ class ImportController
             is_array($parts)
             && in_array(strtolower((string) ($parts['scheme'] ?? '')), ['http', 'https'], true)
             && !empty($parts['host'])
+            && !isset($parts['user'])
+            && !isset($parts['pass'])
         ) {
             return $raw;
         }
@@ -549,6 +691,9 @@ class ImportController
             !is_array($parts)
             || strtolower((string) ($parts['scheme'] ?? '')) !== 'https'
             || strtolower((string) ($parts['host'] ?? '')) !== 'open.spotify.com'
+            || isset($parts['user'])
+            || isset($parts['pass'])
+            || isset($parts['port'])
         ) {
             return null;
         }
@@ -567,6 +712,9 @@ class ImportController
             || strtolower((string) ($parts['scheme'] ?? '')) !== 'https'
             || strtolower((string) ($parts['host'] ?? '')) !== $allowedHost
             || ($parts['path'] ?? '') !== '/playlist'
+            || isset($parts['user'])
+            || isset($parts['pass'])
+            || isset($parts['port'])
         ) {
             return null;
         }

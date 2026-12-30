@@ -310,7 +310,7 @@ class PlaylistRepository
     public function getTracksForPlaylist(int $playlistId): array
     {
         $stmt = $this->db->prepare(
-            'SELECT t.id, t.title, t.artist, t.cover_url, t.duration_ms,
+            'SELECT pt.position, t.id, t.title, t.artist, t.cover_url, t.duration_ms,
                     t.spotify_id, t.apple_music_id, t.youtube_music_id
              FROM playlist_tracks pt
              INNER JOIN tracks t ON t.id = pt.track_id
