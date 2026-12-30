@@ -4,13 +4,15 @@ import { ImportResultBanner } from './components/ImportResultBanner';
 import { AppleMusicIcon, SpotifyIcon, YouTubeMusicIcon } from './components/PlatformIcons';
 import { PlaylistCard } from './components/PlaylistCard';
 import { PlaylistForm } from './components/PlaylistForm';
-import { ProgressState } from './components/ProgressState';
 import { SpotifyImportModal } from './components/SpotifyImportModal';
 import { TrackList } from './components/TrackList';
 import { YouTubeImportModal } from './components/YouTubeImportModal';
-import { SLUG_PATTERN } from './utils/format';
+import { SLUG_PATTERN, getPlatformMeta } from './utils/format';
 
 const PAGE_SIZE = 12;
+const BG_JOBS_STORAGE_KEY = 'orpheus_bg_jobs';
+const BG_JOB_MAX_AGE_MS = 60 * 60 * 1000; // 1 hour
+const MAX_BG_JOBS = 10;
 
 const SOURCE_PLATFORMS = [
   { key: 'all', label: 'All sources', Icon: null },
@@ -26,6 +28,78 @@ const EMPTY_PAGINATION = {
   hasMore: false,
   nextOffset: null,
 };
+
+function sanitizeBgJob(raw) {
+  if (!raw || typeof raw !== 'object' || !SLUG_PATTERN.test(String(raw.slug || ''))) {
+    return null;
+  }
+
+  const status = ['queued', 'processing', 'completed', 'failed'].includes(raw.status)
+    ? raw.status
+    : 'queued';
+
+  return {
+    slug: String(raw.slug),
+    status,
+    title: typeof raw.title === 'string' ? raw.title : '',
+    source_platform: typeof raw.source_platform === 'string' ? raw.source_platform : '',
+    source_url: typeof raw.source_url === 'string' ? raw.source_url : '',
+    track_count: Math.max(0, Number(raw.track_count) || 0),
+    processed_count: Math.max(0, Number(raw.processed_count) || 0),
+    error_message: typeof raw.error_message === 'string' ? raw.error_message : '',
+    genres: Array.isArray(raw.genres) ? raw.genres : [],
+    addedAt: Number.isFinite(Number(raw.addedAt)) ? Number(raw.addedAt) : Date.now(),
+  };
+}
+
+function loadStoredBgJobs() {
+  try {
+    const raw = window.localStorage.getItem(BG_JOBS_STORAGE_KEY);
+    if (!raw) return [];
+
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+
+    const cutoff = Date.now() - BG_JOB_MAX_AGE_MS;
+    const seen = new Set();
+
+    return parsed
+      .map(sanitizeBgJob)
+      .filter((job) => {
+        if (!job || seen.has(job.slug) || job.addedAt < cutoff) return false;
+        // Only restore jobs that were still actively running across refresh
+        if (job.status !== 'queued' && job.status !== 'processing') return false;
+        seen.add(job.slug);
+        return true;
+      })
+      .slice(0, MAX_BG_JOBS);
+  } catch {
+    return [];
+  }
+}
+
+function saveStoredBgJobs(jobs) {
+  try {
+    const activeOnly = jobs
+      .filter((job) => job.status === 'queued' || job.status === 'processing')
+      .slice(0, MAX_BG_JOBS);
+
+    if (activeOnly.length === 0) {
+      window.localStorage.removeItem(BG_JOBS_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(BG_JOBS_STORAGE_KEY, JSON.stringify(activeOnly));
+    }
+  } catch {
+    // Ignore storage quota or private-mode errors
+  }
+}
+
+function getJobPercent(job) {
+  const total = Number(job?.track_count) || 0;
+  const processed = Number(job?.processed_count) || 0;
+  if (total <= 0) return null;
+  return Math.max(0, Math.min(100, Math.round((processed / total) * 100)));
+}
 
 function mergeGenres(prev, items) {
   const map = new Map(prev.map((genre) => [genre.slug, genre]));
@@ -112,6 +186,10 @@ export default function App() {
   const [loadMoreError, setLoadMoreError] = useState('');
   const [hasLoadedList, setHasLoadedList] = useState(false);
   const [listError, setListError] = useState('');
+  const [libraryRefreshNonce, setLibraryRefreshNonce] = useState(0);
+
+  const [backgroundJobs, setBackgroundJobs] = useState(() => loadStoredBgJobs());
+  const [bgRetrySlug, setBgRetrySlug] = useState(null);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
@@ -125,12 +203,27 @@ export default function App() {
   );
 
   const loadMoreAbortRef = useRef(null);
+  const backgroundJobsRef = useRef(backgroundJobs);
+  const activeSlugRef = useRef(null);
 
   const activeSlug = getSlugFromPath(pathname);
   const currentPlaylist = playlist?.slug === activeSlug ? playlist : null;
   const hasActiveFilters = Boolean(
     debouncedQuery || activeGenre !== 'all' || activePlatform !== 'all'
   );
+  const hasActiveBgJobs = backgroundJobs.some(
+    (job) => job.status === 'queued' || job.status === 'processing'
+  );
+
+  // Keep refs synced before the background polling effect runs
+  useEffect(() => {
+    backgroundJobsRef.current = backgroundJobs;
+    saveStoredBgJobs(backgroundJobs);
+  }, [backgroundJobs]);
+
+  useEffect(() => {
+    activeSlugRef.current = activeSlug;
+  }, [activeSlug]);
 
   useEffect(() => {
     if (importResult) {
@@ -153,11 +246,29 @@ export default function App() {
     return () => window.clearTimeout(timerId);
   }, [searchQuery]);
 
-  const navigate = useCallback((nextPath) => {
+  const navigate = useCallback((nextPath, { replace = false } = {}) => {
     if (window.location.pathname !== nextPath) {
-      window.history.pushState({}, '', nextPath);
+      if (replace) {
+        window.history.replaceState({}, '', nextPath);
+      } else {
+        window.history.pushState({}, '', nextPath);
+      }
     }
     setPathname(nextPath);
+  }, []);
+
+  const upsertBackgroundJob = useCallback((data) => {
+    const job = sanitizeBgJob({ ...data, addedAt: Date.now() });
+    if (!job) return;
+
+    setBackgroundJobs((prev) => {
+      const rest = prev.filter((item) => item.slug !== job.slug);
+      return [job, ...rest].slice(0, MAX_BG_JOBS);
+    });
+  }, []);
+
+  const dismissBackgroundJob = useCallback((slug) => {
+    setBackgroundJobs((prev) => prev.filter((item) => item.slug !== slug));
   }, []);
 
   useEffect(() => {
@@ -166,7 +277,113 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  // Load first page of playlists whenever filters or sorting change
+  // Poll queued/processing jobs silently in the background
+  useEffect(() => {
+    if (!hasActiveBgJobs) return undefined;
+
+    let cancelled = false;
+    let timerId = null;
+    const controller = new AbortController();
+
+    async function pollBackgroundJobs() {
+      const targets = backgroundJobsRef.current.filter(
+        (job) =>
+          (job.status === 'queued' || job.status === 'processing') &&
+          job.slug !== activeSlugRef.current
+      );
+
+      if (targets.length === 0) {
+        return;
+      }
+
+      const settled = await Promise.allSettled(
+        targets.map(async (job) => ({
+          slug: job.slug,
+          data: await getPlaylist(job.slug, { signal: controller.signal }),
+        }))
+      );
+
+      if (cancelled) return;
+
+      const updates = new Map();
+      const removeSlugs = new Set();
+      let completedAny = false;
+      let hadNetworkIssue = false;
+
+      for (const result of settled) {
+        if (result.status === 'fulfilled') {
+          const { slug, data } = result.value;
+          updates.set(slug, data);
+          if (data.status === 'completed') {
+            completedAny = true;
+          }
+        } else {
+          const err = result.reason;
+          if (err?.name === 'AbortError') return;
+          hadNetworkIssue = true;
+        }
+      }
+
+      // Match 404 rejections by index so removed playlists stop polling
+      settled.forEach((result, index) => {
+        if (
+          result.status === 'rejected' &&
+          result.reason instanceof ApiError &&
+          result.reason.status === 404
+        ) {
+          removeSlugs.add(targets[index].slug);
+        }
+      });
+
+      if (updates.size > 0 || removeSlugs.size > 0) {
+        setBackgroundJobs((prev) =>
+          prev
+            .filter((job) => !removeSlugs.has(job.slug))
+            .map((job) => {
+              const fresh = updates.get(job.slug);
+              if (!fresh) return job;
+
+              return {
+                ...job,
+                status: fresh.status || job.status,
+                title: fresh.title || job.title,
+                source_platform: fresh.source_platform || job.source_platform,
+                source_url: fresh.source_url || job.source_url,
+                track_count: Math.max(0, Number(fresh.track_count) || 0),
+                processed_count: Math.max(0, Number(fresh.processed_count) || 0),
+                error_message: fresh.error_message || '',
+                genres: Array.isArray(fresh.genres) ? fresh.genres : job.genres,
+              };
+            })
+        );
+      }
+
+      if (completedAny) {
+        setLibraryRefreshNonce((n) => n + 1);
+      }
+
+      const stillActive = targets.some((job) => {
+        if (removeSlugs.has(job.slug)) return false;
+        const fresh = updates.get(job.slug);
+        if (!fresh) return true;
+        return fresh.status === 'queued' || fresh.status === 'processing';
+      });
+
+      if (stillActive && !cancelled) {
+        timerId = window.setTimeout(pollBackgroundJobs, hadNetworkIssue ? 4000 : 2500);
+      }
+    }
+
+    timerId = window.setTimeout(pollBackgroundJobs, 1800);
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+      controller.abort();
+    };
+  }, [hasActiveBgJobs, activeSlug]);
+
+  // Load first page of playlists whenever filters, sorting, or background completion changes
   useEffect(() => {
     if (activeSlug) {
       setCardImport(null);
@@ -214,9 +431,9 @@ export default function App() {
       controller.abort();
       loadMoreAbortRef.current?.abort();
     };
-  }, [activeSlug, debouncedQuery, sortBy, activeGenre, activePlatform]);
+  }, [activeSlug, debouncedQuery, sortBy, activeGenre, activePlatform, libraryRefreshNonce]);
 
-  // Poll individual playlist when on /p/:slug
+  // Load individual playlist on /p/:slug (redirects still-processing links home to the background dock)
   useEffect(() => {
     if (!activeSlug) {
       setPlaylist(null);
@@ -247,11 +464,17 @@ export default function App() {
         const data = await getPlaylist(activeSlug, { signal: controller.signal });
         if (cancelled) return;
 
+        if (data.status === 'queued' || data.status === 'processing') {
+          upsertBackgroundJob(data);
+          navigate('/', { replace: true });
+          return;
+        }
+
         setPlaylist(data);
         setPollWarning('');
 
-        if (data.status === 'queued' || data.status === 'processing') {
-          timerId = window.setTimeout(poll, 2500);
+        if (data.status === 'completed') {
+          dismissBackgroundJob(activeSlug);
         }
       } catch (err) {
         if (cancelled || err.name === 'AbortError') return;
@@ -274,7 +497,7 @@ export default function App() {
       if (timerId !== null) window.clearTimeout(timerId);
       controller.abort();
     };
-  }, [activeSlug, pollNonce]);
+  }, [activeSlug, pollNonce, dismissBackgroundJob, upsertBackgroundJob, navigate]);
 
   async function handleLoadMore() {
     if (loadingMore || listLoading || !pagination.hasMore || pagination.nextOffset === null) {
@@ -321,19 +544,22 @@ export default function App() {
   }
 
   function handleCreated(data) {
-    loadMoreAbortRef.current?.abort();
-    setPlaylist(data);
-    setLoadError(null);
-    setPollWarning('');
-    setRetryError('');
     setImportResult(null);
     setCardImport(null);
-    setSearchQuery('');
-    setDebouncedQuery('');
-    setActiveGenre('all');
-    setActivePlatform('all');
-    setLoadMoreError('');
-    navigate(`/p/${data.slug}`);
+
+    // If this playlist is already finished, jump straight to its tracks
+    if (data?.status === 'completed' && SLUG_PATTERN.test(String(data.slug || ''))) {
+      dismissBackgroundJob(data.slug);
+      setPlaylist(data);
+      setLoadError(null);
+      setPollWarning('');
+      setRetryError('');
+      navigate(`/p/${data.slug}`);
+      return;
+    }
+
+    // Otherwise keep the user on the home page and track progress silently in the background
+    upsertBackgroundJob(data);
   }
 
   function handleBackHome() {
@@ -363,6 +589,9 @@ export default function App() {
   function handleOpenTracks(targetPlaylist) {
     setImportResult(null);
     setCardImport(null);
+    if (targetPlaylist?.slug) {
+      dismissBackgroundJob(targetPlaylist.slug);
+    }
     navigate(`/p/${targetPlaylist.slug}`);
   }
 
@@ -377,13 +606,23 @@ export default function App() {
 
     try {
       const updated = await createPlaylist(currentPlaylist.source_url, existingGenres);
-      setPlaylist((prev) => ({
-        ...(prev?.slug === activeSlug ? prev : {}),
-        ...updated,
-        error_message: null,
-        tracks: [],
-      }));
-      setPollNonce((n) => n + 1);
+      if (updated?.status === 'completed') {
+        dismissBackgroundJob(updated.slug);
+        setPlaylist((prev) => ({
+          ...(prev?.slug === activeSlug ? prev : {}),
+          ...updated,
+        }));
+        setPollNonce((n) => n + 1);
+      } else {
+        upsertBackgroundJob({
+          ...updated,
+          title: currentPlaylist.title || '',
+          source_platform: currentPlaylist.source_platform || '',
+          source_url: currentPlaylist.source_url,
+          genres: currentPlaylist.genres || [],
+        });
+        navigate('/');
+      }
     } catch (err) {
       if (err instanceof ApiError && err.status === 429 && err.retryAfter) {
         setRetryError(`Too many requests. Please wait ${err.retryAfter}s before retrying.`);
@@ -392,6 +631,37 @@ export default function App() {
       }
     } finally {
       setRetrying(false);
+    }
+  }
+
+  async function handleRetryBackgroundJob(job) {
+    if (!job?.source_url || bgRetrySlug) return;
+    setBgRetrySlug(job.slug);
+
+    const existingGenres = Array.isArray(job.genres)
+      ? job.genres.map((genre) => genre.slug).filter(Boolean)
+      : [];
+
+    try {
+      const updated = await createPlaylist(job.source_url, existingGenres);
+      upsertBackgroundJob({
+        ...job,
+        ...updated,
+        error_message: '',
+      });
+    } catch (err) {
+      const msg =
+        err instanceof ApiError && err.status === 429 && err.retryAfter
+          ? `Too many requests. Wait ${err.retryAfter}s.`
+          : err.message || 'Could not restart processing.';
+
+      setBackgroundJobs((prev) =>
+        prev.map((item) =>
+          item.slug === job.slug ? { ...item, error_message: msg } : item
+        )
+      );
+    } finally {
+      setBgRetrySlug(null);
     }
   }
 
@@ -657,11 +927,10 @@ export default function App() {
             currentPlaylist.status === 'queued' ||
             currentPlaylist.status === 'processing') && (
             <>
-              <ProgressState
-                playlist={currentPlaylist}
-                slug={activeSlug}
-                onBack={handleBackHome}
-              />
+              <div className="library-state" role="status" aria-live="polite">
+                <i className="fa-solid fa-spinner fa-spin" aria-hidden="true" />
+                <span>Loading playlist…</span>
+              </div>
               {pollWarning && <p className="poll-warning">{pollWarning}</p>}
             </>
           )}
@@ -701,6 +970,112 @@ export default function App() {
           <TrackList playlist={currentPlaylist} onBack={handleBackHome} />
         )}
       </main>
+
+      {backgroundJobs.length > 0 && (
+        <aside className="bg-jobs-dock" aria-live="polite" aria-label="Background playlist jobs">
+          {backgroundJobs
+            .filter((job) => job.slug !== activeSlug)
+            .map((job) => {
+              const percent = getJobPercent(job);
+              const isWorking = job.status === 'queued' || job.status === 'processing';
+              const isDone = job.status === 'completed';
+              const isFailed = job.status === 'failed';
+              const sourceLabel = job.source_platform
+                ? getPlatformMeta(job.source_platform).label
+                : '';
+
+              const label =
+                job.title || (sourceLabel ? `${sourceLabel} playlist` : `Playlist ${job.slug}`);
+
+              const statusText = isDone
+                ? `Ready • ${job.track_count} ${job.track_count === 1 ? 'track' : 'tracks'} added`
+                : isFailed
+                  ? job.error_message || 'Could not process this playlist.'
+                  : percent !== null
+                    ? `Matching in background • ${job.processed_count}/${job.track_count} (${percent}%)`
+                    : job.status === 'processing'
+                      ? 'Reading playlist in background…'
+                      : 'Queued in background…';
+
+              return (
+                <div
+                  key={job.slug}
+                  className={`bg-job-toast ${isDone ? 'is-done' : isFailed ? 'is-failed' : 'is-working'}`}
+                >
+                  <div className="bg-job-top">
+                    <span className="bg-job-icon" aria-hidden="true">
+                      <i
+                        className={
+                          isDone
+                            ? 'fa-solid fa-circle-check'
+                            : isFailed
+                              ? 'fa-solid fa-circle-exclamation'
+                              : 'fa-solid fa-spinner fa-spin'
+                        }
+                      />
+                    </span>
+
+                    <div className="bg-job-copy">
+                      <strong title={label}>{label}</strong>
+                      <small>{statusText}</small>
+                    </div>
+
+                    <button
+                      type="button"
+                      className="bg-job-close"
+                      aria-label={`Dismiss ${label}`}
+                      onClick={() => dismissBackgroundJob(job.slug)}
+                    >
+                      &times;
+                    </button>
+                  </div>
+
+                  {isWorking && (
+                    <div className="bg-job-track" aria-hidden="true">
+                      <div
+                        className={`bg-job-fill ${percent === null ? 'is-indeterminate' : ''}`}
+                        style={percent !== null ? { width: `${percent}%` } : undefined}
+                      />
+                    </div>
+                  )}
+
+                  {(isDone || isFailed) && (
+                    <div className="bg-job-actions">
+                      {isDone && (
+                        <button
+                          type="button"
+                          className="bg-job-btn is-primary"
+                          onClick={() => handleOpenTracks(job)}
+                        >
+                          Open playlist
+                        </button>
+                      )}
+                      {isFailed && job.source_url && (
+                        <button
+                          type="button"
+                          className="bg-job-btn"
+                          disabled={bgRetrySlug === job.slug}
+                          onClick={() => handleRetryBackgroundJob(job)}
+                        >
+                          {bgRetrySlug === job.slug ? 'Retrying…' : 'Retry'}
+                        </button>
+                      )}
+                      {isFailed && !job.source_url && (
+                        <button
+                          type="button"
+                          className="bg-job-btn"
+                          onClick={() => handleOpenTracks(job)}
+                        >
+                          View details
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+        </aside>
+      )}
 
       {cardImport?.platform === 'spotify' && (
         <SpotifyImportModal

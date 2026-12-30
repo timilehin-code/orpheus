@@ -1881,3 +1881,172 @@ code {
   background: var(--danger-soft);
   color: var(--danger);
 }
+
+/* Non-blocking background job tracker */
+.bg-jobs-dock {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 60;
+  width: min(360px, calc(100vw - 28px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  pointer-events: none;
+}
+
+.bg-job-toast {
+  pointer-events: auto;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  padding: 12px 13px;
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.12);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.bg-job-toast.is-done {
+  border-color: var(--spotify-border);
+  background: #f6fcf8;
+}
+
+.bg-job-toast.is-failed {
+  border-color: var(--danger-border);
+  background: #fff7f7;
+}
+
+.bg-job-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.bg-job-icon {
+  margin-top: 2px;
+  font-size: 0.95rem;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.bg-job-toast.is-done .bg-job-icon {
+  color: var(--spotify);
+}
+
+.bg-job-toast.is-failed .bg-job-icon {
+  color: var(--danger);
+}
+
+.bg-job-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.bg-job-copy strong,
+.bg-job-copy small {
+  display: block;
+}
+
+.bg-job-copy strong {
+  font-size: 0.88rem;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bg-job-copy small {
+  margin-top: 2px;
+  font-size: 0.78rem;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.bg-job-close {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 1.15rem;
+  line-height: 1;
+  padding: 0 3px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.bg-job-close:hover {
+  color: var(--text);
+}
+
+.bg-job-track {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+
+.bg-job-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), var(--spotify));
+  transition: width 0.25s ease;
+}
+
+.bg-job-fill.is-indeterminate {
+  width: 40%;
+  animation: bg-job-slide 1.2s ease-in-out infinite;
+}
+
+@keyframes bg-job-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.bg-job-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.bg-job-btn {
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 9px;
+  padding: 5px 11px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.bg-job-btn:hover:not(:disabled) {
+  background: var(--surface-subtle);
+}
+
+.bg-job-btn.is-primary {
+  background: var(--spotify);
+  border-color: var(--spotify);
+  color: #fff;
+}
+
+.bg-job-btn.is-primary:hover:not(:disabled) {
+  filter: brightness(0.95);
+}
+
+.bg-job-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+@media (max-width: 720px) {
+  .bg-jobs-dock {
+    left: 14px;
+    right: 14px;
+    bottom: 14px;
+    width: auto;
+  }
+}
