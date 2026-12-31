@@ -21,9 +21,9 @@ class YouTubeOAuthClient
         ?string $clientSecret = null,
         ?string $redirectUri = null
     ) {
-        $this->clientId = trim($clientId ?? (string) ($_ENV['GOOGLE_CLIENT_ID'] ?? ''));
-        $this->clientSecret = trim($clientSecret ?? (string) ($_ENV['GOOGLE_CLIENT_SECRET'] ?? ''));
-        $this->redirectUri = trim($redirectUri ?? (string) ($_ENV['GOOGLE_REDIRECT_URI'] ?? ''));
+        $this->clientId     = trim($clientId ?? dbEnv('GOOGLE_CLIENT_ID'));
+        $this->clientSecret = trim($clientSecret ?? dbEnv('GOOGLE_CLIENT_SECRET'));
+        $this->redirectUri  = trim($redirectUri ?? dbEnv('GOOGLE_REDIRECT_URI'));
     }
 
     public function buildAuthorizationUrl(string $state): string
