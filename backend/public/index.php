@@ -50,7 +50,7 @@ set_exception_handler(static function (Throwable $e) use ($debug, $isOAuthCallba
 });
 
 // Strict comma-separated CORS allowlist
-$rawOrigins = (string) ($_ENV['ALLOWED_ORIGIN'] ?? 'http://localhost:5173');
+$rawOrigins = dbEnv('ALLOWED_ORIGIN', 'http://localhost:5173');
 $allowedOrigins = array_values(array_filter(array_map(
     static fn(string $o): string => rtrim(trim($o), '/'),
     explode(',', $rawOrigins)

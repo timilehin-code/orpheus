@@ -669,7 +669,7 @@ class ImportController
 
     private function resolveFrontendUrl(): string
     {
-        $raw = rtrim(trim((string) ($_ENV['FRONTEND_URL'] ?? 'http://localhost:5173')), '/');
+        $raw = rtrim(trim(dbEnv('FRONTEND_URL', 'http://localhost:5173')), '/');
         $parts = parse_url($raw);
         if (
             is_array($parts)
