@@ -294,32 +294,27 @@ class YouTubeImporter
         return [$reason, $cleanMessage];
     }
 
-    private function formatApiError(
-        int $status,
-        string $reason,
-        string $apiMessage,
-        string $context
-    ): string {
-        if ($status === 401) {
-            return "YouTube 401 ({$reason}): {$apiMessage}";
-        }
-
-        return match ($reason) {
-            'quotaExceeded', 'dailyLimitExceeded', 'dailyLimitExceededUnreg' => $context === 'create'
-                ? 'YouTube daily API quota reached. Try again after the quota resets.'
-                : 'YouTube daily API quota reached. Already-added songs were kept in your playlist.',
-            'youtubeSignupRequired' => 'This Google account does not have a YouTube channel yet. Open YouTube once to create a channel, then retry.',
-            'insufficientPermissions' => 'YouTube permission was missing. Re-run the import and approve YouTube access.',
-            'accessNotConfigured' => 'YouTube Data API v3 is not enabled for this Google Cloud project.',
-            'userRateLimitExceeded', 'rateLimitExceeded' => 'YouTube rate limit reached. Already-added songs were kept in your playlist.',
-            'channelClosed', 'accountSuspended' => 'This YouTube channel is unavailable or suspended.',
-            'playlistNotFound' => 'The target YouTube playlist could not be found.',
-            'playlistItemsNotAccessible' => 'YouTube blocked adding tracks to this playlist.',
-            'videoNotFound' => 'One or more videos are no longer available on YouTube.',
-            'videoForbidden', 'videoDeleted' => 'One or more videos cannot be added due to YouTube restrictions.',
-            default => "YouTube API error (HTTP {$status})" . ($apiMessage !== '' ? ": {$apiMessage}" : '.'),
-        };
-    }
+   private function formatApiError(
+    int $status,
+    string $reason,
+    string $apiMessage,
+    string $context
+): string {
+    // Handle specific reasons BEFORE the generic 401 fallback
+    return match ($reason) {
+        'youtubeSignupRequired' => 'This Google account does not have a YouTube channel yet. Open YouTube once to create a channel, then retry.',
+        'insufficientPermissions' => 'YouTube permission was missing. Re-run the import and approve YouTube access.',
+        'accessNotConfigured' => 'YouTube Data API v3 is not enabled for this Google Cloud project.',
+        'quotaExceeded', 'dailyLimitExceeded', 'dailyLimitExceededUnreg' => $context === 'create'
+            ? 'YouTube daily API quota reached. Try again after the quota resets.'
+            : 'YouTube daily API quota reached. Already-added songs were kept in your playlist.',
+        'userRateLimitExceeded', 'rateLimitExceeded' => 'YouTube rate limit reached. Already-added songs were kept in your playlist.',
+        'authError', 'unauthorized' => 'YouTube authorization expired or was rejected. Please try connecting again.',
+        default => $status === 401
+            ? 'YouTube authorization expired or was rejected.'
+            : ($apiMessage !== '' ? $apiMessage : "YouTube API request failed (HTTP {$status})."),
+    };
+}
 
     private function sanitizeText(string $text, int $maxLength, string $fallback): string
     {
