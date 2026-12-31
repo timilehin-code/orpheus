@@ -83,7 +83,12 @@ if (!$isOAuthCallback) {
 }
 
 if ($method === 'GET' && ($path === '/' || preg_match('#/api/health/?$#', $path))) {
-    echo json_encode(['status' => 'ok', 'service' => 'orpheus-api'], JSON_UNESCAPED_SLASHES);
+    echo json_encode([
+        'status'           => 'ok',
+        'service'          => 'orpheus-api',
+        'env_frontend_url' => function_exists('dbEnv') ? dbEnv('FRONTEND_URL', 'MISSING') : 'NO_DBENV',
+        'getenv_frontend'  => getenv('FRONTEND_URL') ?: 'MISSING',
+    ], JSON_UNESCAPED_SLASHES);
     exit;
 }
 
