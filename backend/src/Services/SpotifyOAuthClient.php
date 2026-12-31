@@ -17,9 +17,9 @@ class SpotifyOAuthClient
         ?string $clientSecret = null,
         ?string $redirectUri = null
     ) {
-        $this->clientId = trim($clientId ?? (string) ($_ENV['SPOTIFY_CLIENT_ID'] ?? ''));
-        $this->clientSecret = trim($clientSecret ?? (string) ($_ENV['SPOTIFY_CLIENT_SECRET'] ?? ''));
-        $this->redirectUri = trim($redirectUri ?? (string) ($_ENV['SPOTIFY_REDIRECT_URI'] ?? ''));
+        $this->clientId     = trim($clientId ?? dbEnv('SPOTIFY_CLIENT_ID'));
+        $this->clientSecret = trim($clientSecret ?? dbEnv('SPOTIFY_CLIENT_SECRET'));
+        $this->redirectUri  = trim($redirectUri ?? dbEnv('SPOTIFY_REDIRECT_URI'));
     }
 
     public function buildAuthorizationUrl(string $state, bool $isPublic): string
