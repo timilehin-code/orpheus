@@ -301,7 +301,7 @@ class YouTubeImporter
         string $context
     ): string {
         if ($status === 401) {
-            return 'YouTube authorization expired or was rejected.';
+            return "YouTube 401 ({$reason}): {$apiMessage}";
         }
 
         return match ($reason) {
